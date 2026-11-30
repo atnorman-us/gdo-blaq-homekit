@@ -15,36 +15,40 @@ static size_t s_write_pos = 0;
 static bool s_wrapped = false;
 static SemaphoreHandle_t s_mutex = nullptr;
 static vprintf_like_t s_original_vprintf = nullptr;
+// Shared formatting buffer guarded by s_mutex rather than allocated on each
+// calling task's stack: tiny system tasks like sys_evt and Tmr Svc call
+// ESP_LOG* too, and a 256-byte stack array pushes them toward overflow.
+static char s_format_buf[256];
 
-// Replaces esp_log's output function. Formats each log call into a bounded
-// stack buffer, appends it into the circular buffer, then forwards to
+// Replaces esp_log's output function. Formats each log call into the shared
+// buffer under s_mutex, appends it into the circular buffer, then forwards to
 // whatever vprintf esp_log was using before (normally UART) so existing
 // serial logging behavior is unchanged.
 static int ring_vprintf(const char *fmt, va_list args)
 {
-    char line[256];
-    va_list args_copy;
-    va_copy(args_copy, args);
-    int n = vsnprintf(line, sizeof(line), fmt, args_copy);
-    va_end(args_copy);
+    int n = 0;
+    if (s_buf && s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        va_list args_copy;
+        va_copy(args_copy, args);
+        n = vsnprintf(s_format_buf, sizeof(s_format_buf), fmt, args_copy);
+        va_end(args_copy);
 
-    if (n > 0 && s_buf) {
-        size_t len = (size_t)n;
-        if (len > sizeof(line) - 1) {
-            len = sizeof(line) - 1; // vsnprintf truncated; only copy what we actually have
-        }
+        if (n > 0) {
+            size_t len = (size_t)n;
+            if (len > sizeof(s_format_buf) - 1) {
+                len = sizeof(s_format_buf) - 1; // vsnprintf truncated; only copy what we actually have
+            }
 
-        if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
             for (size_t i = 0; i < len; i++) {
-                s_buf[s_write_pos] = line[i];
+                s_buf[s_write_pos] = s_format_buf[i];
                 s_write_pos++;
                 if (s_write_pos >= s_capacity) {
                     s_write_pos = 0;
                     s_wrapped = true;
                 }
             }
-            xSemaphoreGive(s_mutex);
         }
+        xSemaphoreGive(s_mutex);
     }
 
     if (s_original_vprintf) {
@@ -69,6 +73,10 @@ void log_ring_buffer_init(size_t capacity_bytes)
                (unsigned)capacity_bytes);
         free(s_buf);
         s_buf = nullptr;
+        if (s_mutex) {
+            vSemaphoreDelete(s_mutex);
+            s_mutex = nullptr;
+        }
         return;
     }
 
