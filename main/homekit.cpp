@@ -14,6 +14,7 @@ static const char *TAG = "HOMEKIT";
 #include <esp_system.h>
 #include <esp_mac.h>
 #include "bootloader_random.h"
+#include <esp_app_desc.h>
 
 #include <hap_apple_servs.h>
 #include <hap_apple_chars.h>
@@ -389,12 +390,29 @@ void homekit_task_entry(void* ctx) {
     hap_init(HAP_TRANSPORT_WIFI);
     bootloader_random_disable();
 
+    // Report the real app firmware version to HomeKit instead of hardcoded
+    // "dev". esp-homekit-sdk compares fw_rev against NVS on boot and only
+    // increments the HAP configuration number (c#) when it changes; keeping
+    // "dev" forever left paired controllers caching stale service/characteristic
+    // IIDs across upgrades that changed the accessory layout.
+    static char fw_rev[33];
+    const esp_app_desc_t *app_desc = esp_app_get_description();
+    size_t ver_len = (app_desc && app_desc->version[0])
+        ? strnlen(app_desc->version, sizeof(app_desc->version))
+        : 0;
+    if (ver_len > 0 && ver_len < sizeof(fw_rev)) {
+        memcpy(fw_rev, app_desc->version, ver_len);
+        fw_rev[ver_len] = '\0';
+    } else {
+        strcpy(fw_rev, "0.0.0");
+    }
+
     hap_acc_cfg_t config;
     config.name = device_name;
     config.manufacturer = const_cast<char*>("Konnected Inc");
     config.model = const_cast<char*>("blaQ");
     config.serial_num = serial_number;
-    config.fw_rev = const_cast<char*>("dev");
+    config.fw_rev = fw_rev;
     config.hw_rev = NULL;
     config.identify_routine = identify;
     config.cid = HAP_CID_GARAGE_DOOR_OPENER;
