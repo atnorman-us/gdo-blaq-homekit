@@ -158,9 +158,14 @@ typedef union { uint32_t u; bool b; } hap_val_t;
 struct hap_char_t { const char *uuid; hap_val_t value; };
 struct hap_write_data_t { hap_char_t *hc; hap_val_t val; int *status; };
 #include <atomic>
+#define HOMEKIT_CHARACTERISTIC_TARGET_LOCK_STATE_UNSECURED 0
 #define HOMEKIT_CHARACTERISTIC_TARGET_LOCK_STATE_SECURED 1
 static int command_result, opens, closes, locks, unlocks;
 static std::atomic<uint8_t> last_target{0xFF};
+static std::atomic<uint8_t> last_lock_target{0xFF};
+static std::atomic<int64_t> s_lock_write_ms{0};
+static int64_t fake_time_us = 1000000;
+static int64_t esp_timer_get_time() { return fake_time_us; }
 static const char *hap_char_get_type_uuid(hap_char_t *hc) { return hc->uuid; }
 static int gdo_control_open() { ++opens; return command_result; }
 static int gdo_control_close() { ++closes; return command_result; }
@@ -207,7 +212,6 @@ int main() {
  assert(gdo_svc_set(&write, 1, nullptr, nullptr) == HAP_FAIL);
  assert(status == HAP_STATUS_VAL_INVALID && closes == 2 && opens == 0);
 
-
  // Previously queued Open must not win over a newer accepted Close.
  for (uint32_t target = 0; target <= 1; ++target) {
    command_result = 0;
@@ -230,15 +234,22 @@ int main() {
  consume(&door);
  assert(door.value.u == 0);
 
- // Lock Target State: committed only when gdolib accepted the command.
+ // Lock Target State: committed only when gdolib accepted the command, and
+ // records last_lock_target so a dropped command can later revert.
  command_result = 0;
  hap_char_t lock = {"lock", {.u = 0}};
  hap_write_data_t lock_write = {&lock, {.u = 1}, &status};
  assert(gdo_svc_set(&lock_write, 1, nullptr, nullptr) == HAP_SUCCESS);
  assert(status == HAP_STATUS_SUCCESS && lock.value.u == 1 && locks == 1 && unlocks == 0);
+ assert(last_lock_target.load() == 1 && s_lock_write_ms.load() == 1000);
  lock_write.val.u = 0; command_result = 0x103;
  assert(gdo_svc_set(&lock_write, 1, nullptr, nullptr) == HAP_FAIL);
  assert(status == HAP_STATUS_COMM_ERR && lock.value.u == 1 && unlocks == 1);
+ assert(last_lock_target.load() == 1);
+ // Invalid lock target value must be rejected without calling gdo_unlock().
+ lock_write.val.u = 9; command_result = 0;
+ assert(gdo_svc_set(&lock_write, 1, nullptr, nullptr) == HAP_FAIL);
+ assert(status == HAP_STATUS_VAL_INVALID && unlocks == 1 && locks == 1);
 }
 '''
         run_c(source, cpp=True)
@@ -246,6 +257,7 @@ int main() {
     def test_light_write_reports_failure_without_committing(self):
         source = r'''
 #include <assert.h>
+#include <atomic>
 #include <stdint.h>
 #include <string.h>
 #define ESP_LOGI(...) ((void)0)
@@ -257,11 +269,15 @@ int main() {
 #define HAP_STATUS_COMM_ERR -2
 #define HAP_STATUS_RES_ABSENT -4
 #define HAP_CHAR_UUID_ON "on"
+enum gdo_light_state_t { GDO_LIGHT_STATE_OFF = 0, GDO_LIGHT_STATE_ON = 1, GDO_LIGHT_STATE_MAX = 2 };
 typedef int esp_err_t;
 typedef union { uint32_t u; bool b; } hap_val_t;
 struct hap_char_t { const char *uuid; hap_val_t value; };
 struct hap_write_data_t { hap_char_t *hc; hap_val_t val; int *status; };
 static int command_result, ons, offs;
+static std::atomic<gdo_light_state_t> last_light{GDO_LIGHT_STATE_MAX};
+static std::atomic<int64_t> s_light_write_ms{0};
+static int64_t esp_timer_get_time() { return 2000000; }
 static const char *hap_char_get_type_uuid(hap_char_t *hc) { return hc->uuid; }
 static int gdo_light_on() { ++ons; return command_result; }
 static int gdo_light_off() { ++offs; return command_result; }
@@ -275,15 +291,69 @@ int main() {
  hap_write_data_t write = {&light, {.b = true}, &status};
  assert(light_svc_set(&write, 1, nullptr, nullptr) == HAP_SUCCESS);
  assert(status == HAP_STATUS_SUCCESS && light.value.b && ons == 1);
+ assert(last_light.load() == GDO_LIGHT_STATE_ON && s_light_write_ms.load() == 2000);
  // gdolib refused (queue full / not synced): HomeKit must not be told the
  // light is now off.
  write.val.b = false; command_result = 0x101;
  assert(light_svc_set(&write, 1, nullptr, nullptr) == HAP_FAIL);
  assert(status == HAP_STATUS_COMM_ERR && light.value.b && offs == 1);
+ assert(last_light.load() == GDO_LIGHT_STATE_ON);
  hap_char_t other = {"other", {.b = false}};
  hap_write_data_t bad = {&other, {.b = true}, &status};
  assert(light_svc_set(&bad, 1, nullptr, nullptr) == HAP_FAIL);
  assert(status == HAP_STATUS_RES_ABSENT && ons == 1 && offs == 1);
+}
+'''
+        run_c(source, cpp=True)
+
+    def test_learn_write_reports_hap_fail_and_handles_multiple_writes(self):
+        source = r'''
+#include <assert.h>
+#include <atomic>
+#include <stdint.h>
+#include <string.h>
+#define ESP_LOGI(...) ((void)0)
+#define ESP_LOGE(...) ((void)0)
+#define ESP_OK 0
+#define HAP_SUCCESS 0
+#define HAP_FAIL -1
+#define HAP_STATUS_SUCCESS 0
+#define HAP_STATUS_COMM_ERR -2
+#define HAP_STATUS_RES_ABSENT -4
+#define HAP_CHAR_UUID_ON "on"
+enum gdo_learn_state_t { GDO_LEARN_STATE_INACTIVE = 0, GDO_LEARN_STATE_ACTIVE = 1, GDO_LEARN_STATE_MAX = 2 };
+typedef int esp_err_t;
+typedef union { uint32_t u; bool b; } hap_val_t;
+struct hap_char_t { const char *uuid; hap_val_t value; };
+struct hap_write_data_t { hap_char_t *hc; hap_val_t val; int *status; };
+static int command_result, acts, deacts;
+static std::atomic<gdo_learn_state_t> last_learn{GDO_LEARN_STATE_MAX};
+static std::atomic<int64_t> s_learn_write_ms{0};
+static int64_t esp_timer_get_time() { return 3000000; }
+static const char *hap_char_get_type_uuid(hap_char_t *hc) { return hc->uuid; }
+static int gdo_activate_learn() { ++acts; return command_result; }
+static int gdo_deactivate_learn() { ++deacts; return command_result; }
+static void hap_char_update_val(hap_char_t *hc, hap_val_t *v) { hc->value = *v; }
+'''
+        source += function('main/homekit.cpp', 'static int learn_svc_set(hap_write_data_t write_data[], int count,')
+        source += r'''
+int main() {
+ hap_char_t learn = {"on", {.b = false}};
+ int status = 99;
+ hap_write_data_t w = {&learn, {.b = true}, &status};
+ assert(learn_svc_set(&w, 1, nullptr, nullptr) == HAP_SUCCESS);
+ assert(status == HAP_STATUS_SUCCESS && learn.value.b && acts == 1 && last_learn.load() == GDO_LEARN_STATE_ACTIVE);
+ // Failure must return HAP_FAIL so esp-homekit-sdk sends HAP_STATUS_COMM_ERR.
+ command_result = 0x103; w.val.b = false;
+ assert(learn_svc_set(&w, 1, nullptr, nullptr) == HAP_FAIL);
+ assert(status == HAP_STATUS_COMM_ERR && learn.value.b && deacts == 1);
+ // Multi-item write must process every entry.
+ command_result = 0;
+ hap_char_t other = {"other", {.b = false}};
+ int st[2] = {99, 99};
+ hap_write_data_t arr[2] = {{&learn, {.b = false}, &st[0]}, {&other, {.b = true}, &st[1]}};
+ assert(learn_svc_set(arr, 2, nullptr, nullptr) == HAP_FAIL);
+ assert(st[0] == HAP_STATUS_SUCCESS && st[1] == HAP_STATUS_RES_ABSENT && !learn.value.b);
 }
 '''
         run_c(source, cpp=True)
@@ -301,24 +371,43 @@ int main() {
 #define pdFALSE 0
 #define pdMS_TO_TICKS(ms) (ms)
 #define HOMEKIT_TARGET_UNKNOWN 0xFF
+#define HOMEKIT_WRITE_GRACE_MS 5000
+#define HOMEKIT_CHARACTERISTIC_TARGET_LOCK_STATE_UNSECURED 0
+#define HOMEKIT_CHARACTERISTIC_TARGET_LOCK_STATE_SECURED 1
+#define HOMEKIT_CHARACTERISTIC_CURRENT_LOCK_STATE_UNSECURED 0
+#define HOMEKIT_CHARACTERISTIC_CURRENT_LOCK_STATE_SECURED 1
 enum gdo_door_state_t { GDO_DOOR_STATE_UNKNOWN, GDO_DOOR_STATE_OPEN, GDO_DOOR_STATE_CLOSED,
  GDO_DOOR_STATE_STOPPED, GDO_DOOR_STATE_OPENING, GDO_DOOR_STATE_CLOSING, GDO_DOOR_STATE_MAX };
-enum class HomeKitNotifDest { DoorCurrentState, DoorTargetState };
+enum gdo_light_state_t { GDO_LIGHT_STATE_OFF = 0, GDO_LIGHT_STATE_ON = 1, GDO_LIGHT_STATE_MAX = 2 };
+enum gdo_lock_state_t { GDO_LOCK_STATE_UNLOCKED = 0, GDO_LOCK_STATE_LOCKED = 1, GDO_LOCK_STATE_MAX = 2 };
+enum class HomeKitNotifDest { DoorCurrentState, DoorTargetState, LockCurrentState, LockTargetState, Light };
 struct GDOEvent { HomeKitNotifDest dest; union { bool b; uint8_t u; } value; };
 typedef int QueueHandle_t;
 static QueueHandle_t gdo_notif_event_q = 1;
 static std::vector<GDOEvent> queued;
 static bool queue_full;
+static int64_t fake_now_us = 1000000;
+static int64_t esp_timer_get_time() { return fake_now_us; }
 static int xQueueSend(QueueHandle_t, const GDOEvent *e, int) {
  if (queue_full) return pdFALSE; queued.push_back(*e); return pdTRUE; }
-static gdo_door_state_t last_door = GDO_DOOR_STATE_MAX;
+static std::atomic<gdo_door_state_t> last_door{GDO_DOOR_STATE_MAX};
 static std::atomic<uint8_t> last_target{HOMEKIT_TARGET_UNKNOWN};
+static std::atomic<gdo_light_state_t> last_light{GDO_LIGHT_STATE_MAX};
+static std::atomic<gdo_lock_state_t> last_lock{GDO_LOCK_STATE_MAX};
+static std::atomic<uint8_t> last_lock_target{HOMEKIT_TARGET_UNKNOWN};
+static std::atomic<int64_t> s_light_write_ms{0};
+static std::atomic<int64_t> s_lock_write_ms{0};
 static uint8_t map_gdo_to_homekit_state(gdo_door_state_t d) { return (uint8_t)d; }
 '''
         source += '''\nstatic int target_enqueue_mutex = 1;\nstatic int xSemaphoreTake(int, int) { return pdTRUE; }\nstatic void xSemaphoreGive(int) {}\n'''
         source += function('main/homekit.cpp', 'static bool queue_homekit_target(uint8_t tgt) {')
         source += function('main/homekit.cpp', 'void notify_homekit_target_door_state_change(uint8_t tgt) {')
         source += function('main/homekit.cpp', 'void notify_homekit_current_door_state_change(gdo_door_state_t door) {')
+        source += function('main/homekit.cpp', 'void notify_homekit_light(gdo_light_state_t light) {')
+        source += function('main/homekit.cpp', 'void notify_homekit_current_lock(gdo_lock_state_t lock) {')
+        source += function('main/homekit.cpp', 'static bool write_grace_active(')
+        source += function('main/homekit.cpp', 'void homekit_reconcile_light(')
+        source += function('main/homekit.cpp', 'void homekit_reconcile_lock(')
         source += r'''
 int main() {
  // Every position event during a transition pushes the same Target.
@@ -330,11 +419,11 @@ int main() {
  queue_full = true;
  notify_homekit_target_door_state_change(1);
  notify_homekit_current_door_state_change(GDO_DOOR_STATE_OPEN);
- assert(queued.size() == 2 && last_target.load() == 0 && last_door == GDO_DOOR_STATE_MAX);
+ assert(queued.size() == 2 && last_target.load() == 0 && last_door.load() == GDO_DOOR_STATE_MAX);
  queue_full = false;
  notify_homekit_target_door_state_change(1);
  notify_homekit_current_door_state_change(GDO_DOOR_STATE_OPEN);
- assert(queued.size() == 4 && last_target.load() == 1 && last_door == GDO_DOOR_STATE_OPEN);
+ assert(queued.size() == 4 && last_target.load() == 1 && last_door.load() == GDO_DOOR_STATE_OPEN);
  // A Target previously accepted by the shared enqueue path updates the cache, so
  // a revert back to the previous value is still pushed.
  last_target.store(0);
@@ -342,6 +431,41 @@ int main() {
  assert(queued.size() == 5);
  notify_homekit_current_door_state_change(GDO_DOOR_STATE_OPEN);
  assert(queued.size() == 5);
+
+ // Dropped Lock write: HomeKit wrote LockTarget=SECURED while opener stayed UNLOCKED.
+ // During the 5 s grace period reconcile holds off; after 5 s it reverts LockTarget.
+ queued.clear();
+ notify_homekit_current_lock(GDO_LOCK_STATE_UNLOCKED);
+ assert(queued.size() == 2);
+ queued.clear();
+ last_lock_target.store(HOMEKIT_CHARACTERISTIC_TARGET_LOCK_STATE_SECURED);
+ s_lock_write_ms.store(1000);
+ fake_now_us = 3000000;   // +2 s: still within 5 s grace
+ homekit_reconcile_lock(GDO_LOCK_STATE_UNLOCKED);
+ assert(queued.empty());
+ fake_now_us = 7000000;   // +6 s: past grace -> revert LockTarget back to UNSECURED
+ homekit_reconcile_lock(GDO_LOCK_STATE_UNLOCKED);
+ assert(queued.size() == 1 && queued[0].dest == HomeKitNotifDest::LockTargetState && queued[0].value.u == 0);
+
+ // Same for Light write: reverts after grace if opener never turned on.
+ queued.clear();
+ notify_homekit_light(GDO_LIGHT_STATE_OFF);
+ queued.clear();
+ last_light.store(GDO_LIGHT_STATE_ON);
+ s_light_write_ms.store(7000);
+ fake_now_us = 10000000;  // +3 s: grace active
+ homekit_reconcile_light(GDO_LIGHT_STATE_OFF);
+ assert(queued.empty());
+ fake_now_us = 13000000;  // +6 s: reverts Light to OFF
+ homekit_reconcile_light(GDO_LIGHT_STATE_OFF);
+ assert(queued.size() == 1 && queued[0].dest == HomeKitNotifDest::Light && !queued[0].value.b);
+
+ // MAX sentinels must never be forwarded as valid states.
+ queued.clear();
+ notify_homekit_light(GDO_LIGHT_STATE_MAX);
+ notify_homekit_current_lock(GDO_LOCK_STATE_MAX);
+ notify_homekit_current_door_state_change(GDO_DOOR_STATE_MAX);
+ assert(queued.empty());
 }
 '''
         run_c(source, cpp=True)

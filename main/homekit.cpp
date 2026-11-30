@@ -51,16 +51,30 @@ extern "C" {
 static bool learn_supported = true;
 static uint32_t last_hap_restart_ms = 0;
 static const uint32_t MIN_RESTART_INTERVAL_MS = 5 * 60 * 1000;  // 5 minutes
-static gdo_light_state_t last_light = GDO_LIGHT_STATE_MAX;
-static gdo_lock_state_t last_lock = GDO_LOCK_STATE_MAX;
-static gdo_door_state_t last_door = GDO_DOOR_STATE_MAX;
-static gdo_motion_state_t last_motion = GDO_MOTION_STATE_MAX;
-static gdo_obstruction_state_t last_obstruction = GDO_OBSTRUCTION_STATE_MAX;
-static gdo_learn_state_t last_learn = GDO_LEARN_STATE_MAX;
+// Last values handed to HomeKit across all tasks (gdolib callback, watchdog,
+// and HAP httpd write callbacks), kept atomic so concurrent updates cannot
+// tear or lose deduplication consistency.
+static std::atomic<gdo_light_state_t> last_light{GDO_LIGHT_STATE_MAX};
+static std::atomic<gdo_lock_state_t> last_lock{GDO_LOCK_STATE_MAX};
+static std::atomic<gdo_door_state_t> last_door{GDO_DOOR_STATE_MAX};
+static std::atomic<gdo_motion_state_t> last_motion{GDO_MOTION_STATE_MAX};
+static std::atomic<gdo_obstruction_state_t> last_obstruction{GDO_OBSTRUCTION_STATE_MAX};
+static std::atomic<gdo_learn_state_t> last_learn{GDO_LEARN_STATE_MAX};
 // Last Target accepted by the notification queue. Only the consumer writes
 // the HAP characteristic; both producers serialize enqueue and deduplication.
 #define HOMEKIT_TARGET_UNKNOWN 0xFF
 static std::atomic<uint8_t> last_target{HOMEKIT_TARGET_UNKNOWN};
+static std::atomic<uint8_t> last_lock_target{HOMEKIT_TARGET_UNKNOWN};
+
+// Timestamps (ms since boot) of the last accepted HomeKit write for Light,
+// Lock, and Learn. During HOMEKIT_WRITE_GRACE_MS the periodic watchdog
+// reconciliation holds off reverting a newly written value so the opener has
+// time to reply; after that, if the opener never confirmed the change, the
+// watchdog reverts HomeKit back to reality.
+#define HOMEKIT_WRITE_GRACE_MS 5000
+static std::atomic<int64_t> s_light_write_ms{0};
+static std::atomic<int64_t> s_lock_write_ms{0};
+static std::atomic<int64_t> s_learn_write_ms{0};
 
 
 #define DEVICE_NAME_SIZE 19
@@ -282,28 +296,35 @@ int identify(hap_acc_t *acc) {
 static int learn_svc_set(hap_write_data_t write_data[], int count,
                          void *serv_priv, void *write_priv)
 {
-    hap_write_data_t *write = &write_data[0];
+    int ret = HAP_SUCCESS;
 
-    if (!strcmp(hap_char_get_type_uuid(write->hc), HAP_CHAR_UUID_ON)) {
-        bool enable = write->val.b;
-        ESP_LOGI(TAG, "Learn mode: %s", enable ? "Activate" : "Deactivate");
+    for (int i = 0; i < count; i++) {
+        hap_write_data_t *write = &write_data[i];
 
-        esp_err_t err = enable ? gdo_activate_learn()
-                               : gdo_deactivate_learn();
+        if (!strcmp(hap_char_get_type_uuid(write->hc), HAP_CHAR_UUID_ON)) {
+            bool enable = write->val.b;
+            ESP_LOGI(TAG, "Learn mode: %s", enable ? "Activate" : "Deactivate");
 
-        if (err == ESP_OK) {
-            hap_char_update_val(write->hc, &(write->val));
-            *(write->status) = HAP_STATUS_SUCCESS;
+            esp_err_t err = enable ? gdo_activate_learn()
+                                   : gdo_deactivate_learn();
+
+            if (err == ESP_OK) {
+                hap_char_update_val(write->hc, &(write->val));
+                last_learn.store(enable ? GDO_LEARN_STATE_ACTIVE : GDO_LEARN_STATE_INACTIVE);
+                s_learn_write_ms.store(esp_timer_get_time() / 1000);
+                *(write->status) = HAP_STATUS_SUCCESS;
+            } else {
+                ESP_LOGE(TAG, "Learn mode command failed: %d", err);
+                *(write->status) = HAP_STATUS_COMM_ERR;
+                ret = HAP_FAIL;
+            }
         } else {
-            ESP_LOGE(TAG, "Learn mode command failed: %d", err);
-            *(write->status) = HAP_STATUS_COMM_ERR;
+            *(write->status) = HAP_STATUS_RES_ABSENT;
+            ret = HAP_FAIL;
         }
-
-        return HAP_SUCCESS;
     }
 
-    *(write->status) = HAP_STATUS_RES_ABSENT;
-    return HAP_FAIL;
+    return ret;
 }
 
 void homekit_task_entry(void* ctx) {
@@ -589,6 +610,13 @@ static int gdo_svc_set(hap_write_data_t write_data[], int count, void *serv_priv
             }
 
         } else if (!strcmp(hap_char_get_type_uuid(write->hc), HAP_CHAR_UUID_LOCK_TARGET_STATE)) {
+            if (write->val.u != HOMEKIT_CHARACTERISTIC_TARGET_LOCK_STATE_UNSECURED &&
+                write->val.u != HOMEKIT_CHARACTERISTIC_TARGET_LOCK_STATE_SECURED) {
+                ESP_LOGE(TAG, "invalid target lock state set requested: %" PRIu32, write->val.u);
+                *(write->status) = HAP_STATUS_VAL_INVALID;
+                ret = HAP_FAIL;
+                continue;
+            }
             bool secure = (write->val.u == HOMEKIT_CHARACTERISTIC_TARGET_LOCK_STATE_SECURED);
             ESP_LOGI(TAG, "set lock state: %s", secure ? "Locked" : "Unlocked");
             // Only commit the value HomeKit asked for if gdolib accepted the
@@ -598,6 +626,10 @@ static int gdo_svc_set(hap_write_data_t write_data[], int count, void *serv_priv
             esp_err_t err = secure ? gdo_lock() : gdo_unlock();
             if (err == ESP_OK) {
                 hap_char_update_val(write->hc, &(write->val));
+                // Record the target we just gave HomeKit so a dropped/ignored
+                // lock command can later be reverted by notify_homekit_current_lock().
+                last_lock_target.store((uint8_t)write->val.u);
+                s_lock_write_ms.store(esp_timer_get_time() / 1000);
                 *(write->status) = HAP_STATUS_SUCCESS;
             } else {
                 ESP_LOGE(TAG, "lock command failed: %d", err);
@@ -666,7 +698,7 @@ void notify_homekit_target_door_state_change(uint8_t tgt) {
 // Repeating the same value cannot force delivery of a missed notification;
 // do not fabricate an intermediate door state to bypass that rule.
 void notify_homekit_current_door_state_change(gdo_door_state_t door) {
-    if (door == last_door) return;
+    if (door == GDO_DOOR_STATE_MAX || door == last_door.load()) return;
 
     GDOEvent e;
     e.dest = HomeKitNotifDest::DoorCurrentState;
@@ -681,7 +713,7 @@ void notify_homekit_current_door_state_change(gdo_door_state_t door) {
     // and never retry.
     if (gdo_notif_event_q &&
         xQueueSend(gdo_notif_event_q, &e, pdMS_TO_TICKS(20)) == pdTRUE) {
-        last_door = door;
+        last_door.store(door);
     } else {
         ESP_LOGE(TAG, "could not queue homekit notif of door current state (queue full)");
     }
@@ -702,6 +734,8 @@ static int light_svc_set(hap_write_data_t write_data[], int count, void *serv_pr
             esp_err_t err = write->val.b ? gdo_light_on() : gdo_light_off();
             if (err == ESP_OK) {
                 hap_char_update_val(write->hc, &(write->val));
+                last_light.store(write->val.b ? GDO_LIGHT_STATE_ON : GDO_LIGHT_STATE_OFF);
+                s_light_write_ms.store(esp_timer_get_time() / 1000);
                 *(write->status) = HAP_STATUS_SUCCESS;
             } else {
                 ESP_LOGE(TAG, "light command failed: %d", err);
@@ -723,7 +757,7 @@ static int light_svc_set(hap_write_data_t write_data[], int count, void *serv_pr
 
 // this function is called when the current state of the light changes
 void notify_homekit_light(gdo_light_state_t light) {
-    if (light == last_light) return;
+    if (light == GDO_LIGHT_STATE_MAX || light == last_light.load()) return;
 
     GDOEvent e;
     e.dest = HomeKitNotifDest::Light;
@@ -731,7 +765,7 @@ void notify_homekit_light(gdo_light_state_t light) {
 
     if (gdo_notif_event_q &&
         xQueueSend(gdo_notif_event_q, &e, pdMS_TO_TICKS(20)) == pdTRUE) {
-        last_light = light;
+        last_light.store(light);
     } else {
         ESP_LOGE(TAG, "could not queue homekit notif of light state (queue full)");
     }
@@ -741,7 +775,7 @@ void notify_homekit_light(gdo_light_state_t light) {
 // (i.e. we wish to update the representation in homekit)
 void notify_homekit_learn(gdo_learn_state_t learn) {
     if (!learn_supported) return;
-    if (learn == last_learn) return;
+    if (learn == GDO_LEARN_STATE_MAX || learn == last_learn.load()) return;
 
     GDOEvent e;
     e.dest = HomeKitNotifDest::Learn;
@@ -749,7 +783,7 @@ void notify_homekit_learn(gdo_learn_state_t learn) {
 
     if (gdo_notif_event_q &&
         xQueueSend(gdo_notif_event_q, &e, pdMS_TO_TICKS(20)) == pdTRUE) {
-        last_learn = learn;
+        last_learn.store(learn);
     } else {
         ESP_LOGE(TAG, "could not queue homekit notif of learn state (queue full)");
     }
@@ -758,7 +792,7 @@ void notify_homekit_learn(gdo_learn_state_t learn) {
 // this function is called when the current state of the obstruction sensor changes in the world
 // (i.e. we wish to update the representation in homekit)
 void notify_homekit_obstruction(gdo_obstruction_state_t obstructed) {
-    if (obstructed == last_obstruction) return;
+    if (obstructed == GDO_OBSTRUCTION_STATE_MAX || obstructed == last_obstruction.load()) return;
 
     GDOEvent e;
     e.dest = HomeKitNotifDest::Obstruction;
@@ -768,7 +802,7 @@ void notify_homekit_obstruction(gdo_obstruction_state_t obstructed) {
 
     if (gdo_notif_event_q &&
         xQueueSend(gdo_notif_event_q, &e, pdMS_TO_TICKS(20)) == pdTRUE) {
-        last_obstruction = obstructed;
+        last_obstruction.store(obstructed);
     } else {
         ESP_LOGE(TAG, "could not queue homekit notif of obstruction state (queue full)");
     }
@@ -777,43 +811,52 @@ void notify_homekit_obstruction(gdo_obstruction_state_t obstructed) {
 // this function is called when the current state of the lock changes in the world (i.e. we wish to
 // update the representation in homekit)
 void notify_homekit_current_lock(gdo_lock_state_t lock) {
-    if (lock == last_lock) return;
+    if (lock == GDO_LOCK_STATE_MAX) return;
 
-    // A change that did not come from HomeKit (wall panel, opener state at
-    // boot) has to move Lock Target State as well, otherwise Current and
-    // Target disagree and the Home app shows "Locking..." or "Unlocking..."
-    // until the next HomeKit write.
-    GDOEvent t;
-    t.dest = HomeKitNotifDest::LockTargetState;
-    t.value.u = (lock == GDO_LOCK_STATE_UNLOCKED)
+    uint8_t desired_target = (lock == GDO_LOCK_STATE_UNLOCKED)
         ? HOMEKIT_CHARACTERISTIC_TARGET_LOCK_STATE_UNSECURED
         : HOMEKIT_CHARACTERISTIC_TARGET_LOCK_STATE_SECURED;
-    // Bail without committing last_lock if Target could not be queued, so
-    // the next call retries both halves together.
-    if (!gdo_notif_event_q ||
-        xQueueSend(gdo_notif_event_q, &t, pdMS_TO_TICKS(20)) != pdTRUE) {
-        ESP_LOGE(TAG, "could not queue homekit notif of lock target state (queue full)");
-        return;
+
+    bool need_target = (desired_target != last_lock_target.load());
+    bool need_current = (lock != last_lock.load());
+    if (!need_target && !need_current) return;
+
+    // A change that did not come from HomeKit (wall panel, opener state at
+    // boot) or a HomeKit write the opener ignored has to move Lock Target
+    // State to match reality, otherwise Current and Target disagree and the
+    // Home app shows "Locking..." or "Unlocking..." indefinitely.
+    if (need_target) {
+        GDOEvent t;
+        t.dest = HomeKitNotifDest::LockTargetState;
+        t.value.u = desired_target;
+        if (!gdo_notif_event_q ||
+            xQueueSend(gdo_notif_event_q, &t, pdMS_TO_TICKS(20)) != pdTRUE) {
+            ESP_LOGE(TAG, "could not queue homekit notif of lock target state (queue full)");
+            return;
+        }
+        last_lock_target.store(desired_target);
     }
 
-    GDOEvent e;
-    e.dest = HomeKitNotifDest::LockCurrentState;
-    e.value.u = (lock == GDO_LOCK_STATE_UNLOCKED)
-        ? HOMEKIT_CHARACTERISTIC_CURRENT_LOCK_STATE_UNSECURED
-        : HOMEKIT_CHARACTERISTIC_CURRENT_LOCK_STATE_SECURED;
+    if (need_current) {
+        GDOEvent e;
+        e.dest = HomeKitNotifDest::LockCurrentState;
+        e.value.u = (lock == GDO_LOCK_STATE_UNLOCKED)
+            ? HOMEKIT_CHARACTERISTIC_CURRENT_LOCK_STATE_UNSECURED
+            : HOMEKIT_CHARACTERISTIC_CURRENT_LOCK_STATE_SECURED;
 
-    if (gdo_notif_event_q &&
-        xQueueSend(gdo_notif_event_q, &e, pdMS_TO_TICKS(20)) == pdTRUE) {
-        last_lock = lock;
-    } else {
-        ESP_LOGE(TAG, "could not queue homekit notif of lock state (queue full)");
+        if (gdo_notif_event_q &&
+            xQueueSend(gdo_notif_event_q, &e, pdMS_TO_TICKS(20)) == pdTRUE) {
+            last_lock.store(lock);
+        } else {
+            ESP_LOGE(TAG, "could not queue homekit notif of lock state (queue full)");
+        }
     }
 }
 
 // this function is called when the state of the motion sensor changes in the world (i.e. we wish to
 // update the representation in homekit)
 void notify_homekit_motion(gdo_motion_state_t motion) {
-    if (motion == last_motion) return;
+    if (motion == GDO_MOTION_STATE_MAX || motion == last_motion.load()) return;
 
     GDOEvent e;
     e.dest = HomeKitNotifDest::Motion;
@@ -823,8 +866,30 @@ void notify_homekit_motion(gdo_motion_state_t motion) {
 
     if (gdo_notif_event_q &&
         xQueueSend(gdo_notif_event_q, &e, pdMS_TO_TICKS(20)) == pdTRUE) {
-        last_motion = motion;
+        last_motion.store(motion);
     } else {
         ESP_LOGE(TAG, "could not queue homekit notif of motion state (queue full)");
     }
+}
+
+static bool write_grace_active(const std::atomic<int64_t> &write_ms) {
+    int64_t t = write_ms.load();
+    if (t == 0) return false;
+    int64_t elapsed = (esp_timer_get_time() / 1000) - t;
+    return elapsed >= 0 && elapsed < HOMEKIT_WRITE_GRACE_MS;
+}
+
+void homekit_reconcile_light(gdo_light_state_t light) {
+    if (write_grace_active(s_light_write_ms)) return;
+    notify_homekit_light(light);
+}
+
+void homekit_reconcile_lock(gdo_lock_state_t lock) {
+    if (write_grace_active(s_lock_write_ms)) return;
+    notify_homekit_current_lock(lock);
+}
+
+void homekit_reconcile_learn(gdo_learn_state_t learn) {
+    if (write_grace_active(s_learn_write_ms)) return;
+    notify_homekit_learn(learn);
 }
