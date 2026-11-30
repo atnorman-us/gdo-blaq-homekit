@@ -1,3 +1,29 @@
+diff --git a/include/nvs_wifi_connect.h b/include/nvs_wifi_connect.h
+index 3ca8a01..71e5332 100644
+--- a/include/nvs_wifi_connect.h
++++ b/include/nvs_wifi_connect.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <stdbool.h>
+ #include <esp_http_server.h>
+ 
+ 
+@@ -72,6 +73,13 @@ typedef esp_err_t (*nvs_wifi_connect_register_uri_handler_t)(httpd_handle_t serv
+ */
+ httpd_handle_t nvs_wifi_connect_start_http_server(int restart_mode , nvs_wifi_connect_register_uri_handler_t register_uri_handler);
+ 
++/*
++*   @brief  Returns true when NVS holds a saved STA mode + non-empty SSID
++*           (used to distinguish a fallback AP after a transient router outage
++*           from an unconfigured or explicit-AP device).
++*/
++bool nvs_wifi_connect_has_sta_config(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+\ No newline at end of file
 diff --git a/private_include/nvs_wifi_connect_private.h b/private_include/nvs_wifi_connect_private.h
 index 81bfe83..d62dbd7 100644
 --- a/private_include/nvs_wifi_connect_private.h
@@ -18,7 +44,7 @@ index 81bfe83..d62dbd7 100644
 +extern nvs_wifi_scan_entry_t g_nvs_wifi_scan[NVS_WIFI_SCAN_MAX];
 +extern int g_nvs_wifi_scan_count;
 diff --git a/source/nvs_wifi_connect.c b/source/nvs_wifi_connect.c
-index d59140f..58ae79d 100644
+index d59140f..dd55dff 100644
 --- a/source/nvs_wifi_connect.c
 +++ b/source/nvs_wifi_connect.c
 @@ -21,6 +21,46 @@ static const char *TAG = "nvs_wifi_connect";
@@ -81,7 +107,7 @@ index d59140f..58ae79d 100644
  
      if (strlen((char *)wifi_config.ap.password) < 8)
      {
-@@ -99,12 +141,13 @@ static void init_softap(char *ap_ssid, char *ap_pass)
+@@ -99,17 +141,19 @@ static void init_softap(char *ap_ssid, char *ap_pass)
          wifi_config.ap.password[0] = 0;
      }
  
@@ -98,7 +124,13 @@ index d59140f..58ae79d 100644
  }
  
  static esp_err_t init_sta(char *sta_ssid, char *sta_pass)
-@@ -141,8 +184,13 @@ static esp_err_t init_sta(char *sta_ssid, char *sta_pass)
+ {
+     esp_err_t err = ESP_OK;
++    short_retry_num = 0;
+     s_wifi_event_group = xEventGroupCreate();
+ 
+     // ESP_ERROR_CHECK(esp_netif_init());
+@@ -141,8 +185,13 @@ static esp_err_t init_sta(char *sta_ssid, char *sta_pass)
                  .required = false},
          },
      };
@@ -114,7 +146,7 @@ index d59140f..58ae79d 100644
  
      ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
      ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-@@ -162,14 +210,12 @@ static esp_err_t init_sta(char *sta_ssid, char *sta_pass)
+@@ -162,14 +211,12 @@ static esp_err_t init_sta(char *sta_ssid, char *sta_pass)
       * happened. */
      if (bits & WIFI_CONNECTED_BIT)
      {
@@ -131,7 +163,7 @@ index d59140f..58ae79d 100644
          err = ESP_FAIL;
      }
      else
-@@ -208,8 +254,8 @@ _ret:
+@@ -208,8 +255,8 @@ _ret:
  
  esp_err_t nvs_wifi_connect(void)
  {
@@ -142,7 +174,22 @@ index d59140f..58ae79d 100644
      char nvs_password[64] = {0};
  
      esp_err_t err = nvs_flash_init();
-@@ -235,16 +281,19 @@ esp_err_t nvs_wifi_connect(void)
+@@ -228,28 +275,55 @@ esp_err_t nvs_wifi_connect(void)
+     {
+         if (strncmp(NVS_WIFI_CONNECT_MODE_STA, nvs_mode, sizeof(NVS_WIFI_CONNECT_MODE_STA)) == 0) // sta
+         {
+-            if ((nvs_get_key_value_str(NVS_STA_ESP_WIFI_SSID_KEY, nvs_ssid) || nvs_get_key_value_str(NVS_STA_ESP_WIFI_PASS_KEY, nvs_password)) == ESP_OK)
++            if (nvs_get_key_value_str(NVS_STA_ESP_WIFI_SSID_KEY, nvs_ssid) == ESP_OK && nvs_ssid[0] != 0)
+             {
+-                if (init_sta(nvs_ssid, nvs_password) == ESP_OK) // ssid & pass OK
++                esp_err_t pass_err = nvs_get_key_value_str(NVS_STA_ESP_WIFI_PASS_KEY, nvs_password);
++                if (pass_err == ESP_ERR_NVS_NOT_FOUND)
++                {
++                    nvs_password[0] = 0; // open STA network (password key never written)
++                    pass_err = ESP_OK;
++                }
++                if (pass_err == ESP_OK && init_sta(nvs_ssid, nvs_password) == ESP_OK) // ssid & pass OK
+                 {
                      return ESP_OK;
                  }
              }
@@ -153,12 +200,21 @@ index d59140f..58ae79d 100644
 -        if (nvs_get_key_value_str(NVS_AP_ESP_WIFI_SSID_KEY, nvs_ssid) || nvs_get_key_value_str(NVS_AP_ESP_WIFI_PASS_KEY, nvs_password) == ESP_OK)
 +        memset(nvs_ssid, 0, sizeof(nvs_ssid));
 +        memset(nvs_password, 0, sizeof(nvs_password));
-+        if (nvs_get_key_value_str(NVS_AP_ESP_WIFI_SSID_KEY, nvs_ssid) == ESP_OK && nvs_ssid[0] != 0 &&
-+            nvs_get_key_value_str(NVS_AP_ESP_WIFI_PASS_KEY, nvs_password) == ESP_OK)
++        if (nvs_get_key_value_str(NVS_AP_ESP_WIFI_SSID_KEY, nvs_ssid) == ESP_OK && nvs_ssid[0] != 0)
          {
 -            init_softap(nvs_ssid, nvs_password); // ssid & pass OK
-+            init_softap(nvs_ssid, nvs_password); // stored AP ssid & pass OK
-             return err;
+-            return err;
++            esp_err_t pass_err = nvs_get_key_value_str(NVS_AP_ESP_WIFI_PASS_KEY, nvs_password);
++            if (pass_err == ESP_ERR_NVS_NOT_FOUND)
++            {
++                nvs_password[0] = 0; // open custom AP
++                pass_err = ESP_OK;
++            }
++            if (pass_err == ESP_OK)
++            {
++                init_softap(nvs_ssid, nvs_password); // stored AP ssid & pass OK
++                return err;
++            }
          }
      }
 -    ESP_LOGE(TAG, "AP ERR ssid=%s pass=%s Start default AP", nvs_ssid, nvs_password);
@@ -166,11 +222,26 @@ index d59140f..58ae79d 100644
      init_softap(CONFIG_DEFAULT_AP_ESP_WIFI_SSID, CONFIG_DEFAULT_AP_ESP_WIFI_PASS);
  
      return ESP_ERR_INVALID_ARG;
+ }
+ 
++bool nvs_wifi_connect_has_sta_config(void)
++{
++    char nvs_mode[64] = {0};
++    char nvs_ssid[64] = {0};
++    return nvs_get_key_value_str(NVS_STA_AP_DEFAULT_MODE_KEY, nvs_mode) == ESP_OK &&
++           strncmp(NVS_WIFI_CONNECT_MODE_STA, nvs_mode, sizeof(NVS_WIFI_CONNECT_MODE_STA)) == 0 &&
++           nvs_get_key_value_str(NVS_STA_ESP_WIFI_SSID_KEY, nvs_ssid) == ESP_OK &&
++           nvs_ssid[0] != 0;
++}
++
+ esp_err_t nvs_wifi_connect_init_sta(char *sta_ssid, char *sta_pass)
+ {
+     esp_err_t err = nvs_flash_init();
 diff --git a/source/nvs_wifi_connect.html b/source/nvs_wifi_connect.html
-index c6d8eff..facf13a 100644
+index c6d8eff..31e7ed4 100644
 --- a/source/nvs_wifi_connect.html
 +++ b/source/nvs_wifi_connect.html
-@@ -1,198 +1,182 @@
+@@ -1,198 +1,192 @@
  <!DOCTYPE html>
 +<html lang="en">
  <head>
@@ -312,6 +383,7 @@ index c6d8eff..facf13a 100644
 +        <input type="password" id="nvsApPass" placeholder="8+ characters, or blank for open" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="63">
      </div>
 +    <label class="show"><input type="checkbox" id="showPw"> Show password</label>
++    <label class="show"><input type="checkbox" id="openNet"> Open network (no password)</label>
  
 -    <div class="column">
 -        <button class="btn" id="Wifi_Upload">Write WiFi data </button>
@@ -390,6 +462,12 @@ index c6d8eff..facf13a 100644
 +        $('nvsStaPass').type = t;
 +        $('nvsApPass').type = t;
 +    });
++    $('openNet').addEventListener('change', function (e) {
++        var open = e.target.checked;
++        $('nvsStaPass').disabled = open;
++        $('nvsApPass').disabled = open;
++        if (open) { $('nvsStaPass').value = ''; $('nvsApPass').value = ''; }
++    });
 +
 +    var scanCount = 0;
 +    $('nvsStaScan').addEventListener('change', function (e) {
@@ -406,18 +484,21 @@ index c6d8eff..facf13a 100644
 +
 +    function sendJson(obj) { socket.send(JSON.stringify(obj)); }
 +
-+    // Sends mode, SSID and (only if the user typed one) the password. A blank
-+    // password keeps whatever is already stored on the device.
++    // Sends mode, SSID and password when typed, or clears a saved password when
++    // "Open network" is checked. Leaving password blank otherwise keeps the
++    // stored password on the device.
 +    function sendWifiData() {
 +        var sta = $('nvsApStaMode').value === 'modeSta';
++        var open = $('openNet').checked;
 +        var ssid = sta ? $('nvsStaSsid') : $('nvsApSsid');
 +        var pass = sta ? $('nvsStaPass') : $('nvsApPass');
 +        if (!ssid.value) { setStatus('Enter a network name first.', 'err'); return false; }
-+        if (!sta && pass.value && pass.value.length < 8) { setStatus('An access point password needs at least 8 characters.', 'err'); return false; }
++        if (!sta && !open && pass.value && pass.value.length < 8) { setStatus('An access point password needs at least 8 characters.', 'err'); return false; }
 +        if (!socket || socket.readyState !== WebSocket.OPEN) { setStatus('Not connected to the device yet - wait a moment and try again.', 'err'); return false; }
 +        sendJson({ name: 'nvsApStaMode', msg: $('nvsApStaMode').value });
 +        sendJson({ name: ssid.id, msg: ssid.value });
-+        if (pass.value) sendJson({ name: pass.id, msg: pass.value });
++        if (open) sendJson({ name: pass.id, msg: '' });
++        else if (pass.value) sendJson({ name: pass.id, msg: pass.value });
 +        return true;
 +    }
 +
@@ -536,7 +617,7 @@ index c6d8eff..facf13a 100644
 \ No newline at end of file
 +</html>
 diff --git a/source/nvs_wifi_connect_http_server.c b/source/nvs_wifi_connect_http_server.c
-index b45134e..262e947 100644
+index b45134e..506b16f 100644
 --- a/source/nvs_wifi_connect_http_server.c
 +++ b/source/nvs_wifi_connect_http_server.c
 @@ -10,6 +10,7 @@
@@ -547,7 +628,7 @@ index b45134e..262e947 100644
  
  static const char *TAG = "nvs_wifi_connect_http_server";
  
-@@ -23,30 +24,102 @@ enum
+@@ -23,30 +24,105 @@ enum
  static int srv_restart = 0;
  static nvs_wifi_connect_register_uri_handler_t srv_register_uri_handler;
  
@@ -663,13 +744,16 @@ index b45134e..262e947 100644
 +    int name_len = t[2].end - t[2].start;
 +    int value_len = t[4].end - t[4].start;
 +    // Caller's buffers are key[16] and value[64], including the terminator.
-+    if (name_len <= 0 || name_len >= 16 || value_len < 0 || value_len >= 64) return ESP_FAIL;
-+    if (json_unescape(jsonstr + t[2].start, name_len, nameStr, 16) < 0) return ESP_FAIL;
++    // Check decoded length inside json_unescape() rather than capping raw
++    // escaped tokens at 63 bytes, so valid 63-char passwords containing quotes
++    // or backslashes (which double in length in JSON) are accepted.
++    if (name_len <= 0 || name_len > 32 || value_len < 0 || value_len > 256) return ESP_FAIL;
++    if (json_unescape(jsonstr + t[2].start, name_len, nameStr, 16) <= 0) return ESP_FAIL;
 +    if (json_unescape(jsonstr + t[4].start, value_len, valStr, 64) < 0) return ESP_FAIL;
      return ESP_OK;
  }
  static void send_json_string(char *str, httpd_req_t *req)
-@@ -59,35 +132,58 @@ static void send_json_string(char *str, httpd_req_t *req)
+@@ -59,35 +135,58 @@ static void send_json_string(char *str, httpd_req_t *req)
      httpd_ws_send_frame(req, &ws_pkt);
  }
  // read & send initial wifi data from nvs
@@ -753,7 +837,7 @@ index b45134e..262e947 100644
  }
  // write wifi data from ws to nvs
  static void set_nvs_data(char *jsonstr, httpd_req_t *req)
-@@ -95,11 +191,12 @@ static void set_nvs_data(char *jsonstr, httpd_req_t *req)
+@@ -95,11 +194,12 @@ static void set_nvs_data(char *jsonstr, httpd_req_t *req)
      char key[16];
      char value[64];
      nvs_handle_t nvs_handle;
@@ -768,7 +852,7 @@ index b45134e..262e947 100644
      }
      else
      {
-@@ -107,7 +204,7 @@ static void set_nvs_data(char *jsonstr, httpd_req_t *req)
+@@ -107,7 +207,7 @@ static void set_nvs_data(char *jsonstr, httpd_req_t *req)
          {
              if (nvs_set_str(nvs_handle, key, value)) // write key/value to nvs
              {
@@ -777,7 +861,18 @@ index b45134e..262e947 100644
              }
              nvs_commit(nvs_handle);
              nvs_close(nvs_handle);
-@@ -150,6 +247,7 @@ static esp_err_t ws_handler(httpd_req_t *req)
+@@ -129,6 +229,10 @@ static void set_nvs_data(char *jsonstr, httpd_req_t *req)
+                 ESP_ERROR_CHECK(esp_event_post(NVS_WIFI_CONNECT_STOP_HTTPD, NVS_WIFI_CONNECT_STOP_HTTPD_EVENT, NULL, 0, portMAX_DELAY));
+             }
+         }
++        else
++        {
++            nvs_close(nvs_handle);
++        }
+     }
+ }
+ static esp_err_t ws_handler(httpd_req_t *req)
+@@ -150,6 +254,7 @@ static esp_err_t ws_handler(httpd_req_t *req)
          ESP_LOGE(TAG, "httpd_ws_recv_frame failed to get frame len with %d", ret);
          return ret;
      }
@@ -785,7 +880,7 @@ index b45134e..262e947 100644
      if (ws_pkt.len)
      {
          /* ws_pkt.len + 1 is for NULL termination as we are expecting a string */
-@@ -198,6 +296,7 @@ static httpd_handle_t start_webserver(void)
+@@ -198,6 +303,7 @@ static httpd_handle_t start_webserver(void)
  {
      httpd_handle_t server = NULL;
      httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -793,7 +888,18 @@ index b45134e..262e947 100644
      // Start the httpd server
      if (httpd_start(&server, &config) == ESP_OK)
      {
-@@ -260,7 +359,6 @@ static void full_stop_httpd_server(void *arg, esp_event_base_t event_base,
+@@ -213,6 +319,10 @@ static httpd_handle_t start_webserver(void)
+             return server;
+     }
+ _ret:
++    if (server)
++    {
++        httpd_stop(server);
++    }
+     ESP_LOGI(TAG, "Error starting server!");
+     return NULL;
+ }
+@@ -260,7 +370,6 @@ static void full_stop_httpd_server(void *arg, esp_event_base_t event_base,
              ESP_ERROR_CHECK(esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, &connect_handler));
              ESP_ERROR_CHECK(esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &disconnect_handler));
              ESP_ERROR_CHECK(esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED, &connect_handler));
@@ -801,7 +907,7 @@ index b45134e..262e947 100644
              ESP_ERROR_CHECK(esp_event_handler_unregister(NVS_WIFI_CONNECT_STOP_HTTPD, NVS_WIFI_CONNECT_STOP_HTTPD_EVENT, &full_stop_httpd_server));
              ESP_LOGI(TAG, "Unregister handlers OK");
          }
-@@ -291,11 +389,14 @@ httpd_handle_t nvs_wifi_connect_start_http_server(int restart, nvs_wifi_connect_
+@@ -291,11 +400,14 @@ httpd_handle_t nvs_wifi_connect_start_http_server(int restart, nvs_wifi_connect_
      ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &connect_handler, &server));
      ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &disconnect_handler, &server));
  
