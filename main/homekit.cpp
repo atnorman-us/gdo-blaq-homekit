@@ -22,6 +22,7 @@ static const char *TAG = "HOMEKIT";
 #include <gdo.h>
 
 #include "wifi.h"
+#include <nvs_wifi_connect.h>
 #include "diag_webserver.h"
 #include "pre_close_warning.h"
 #include "gdo_settings.h"
@@ -196,16 +197,47 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
 // Watchdog task to monitor network connectivity and attempt reconnection if lost
 static void network_watchdog_task(void *pvParameters)
 {
+    int unhealthy_ticks = 0;
+    int64_t ap_idle_since_ms = 0;
+    const int64_t AP_FALLBACK_RETRY_MS = 5 * 60 * 1000;
+
     while (true) {
         wifi_ap_record_t ap_info;
         esp_netif_ip_info_t ip_info = {};
         wifi_mode_t mode = WIFI_MODE_NULL;
         esp_netif_t *sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
 
-        // Only a station has something to reconnect. In setup (softAP) mode
-        // there is no STA interface, and disconnect/connect calls every 5 s
-        // just produce "Network lost" noise.
-        if (esp_wifi_get_mode(&mode) != ESP_OK || mode != WIFI_MODE_STA || !sta_netif) {
+        if (esp_wifi_get_mode(&mode) != ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            continue;
+        }
+
+        // In setup/fallback (softAP / APSTA) mode there is no active STA link
+        // to prod. However, if the device HAS saved STA credentials (e.g., it
+        // booted faster than the home router after a power outage) and nobody
+        // has joined the setup AP for 5 minutes, reboot to retry STA instead of
+        // remaining stranded in open AP mode forever.
+        if (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA) {
+            unhealthy_ticks = 0;
+            wifi_sta_list_t sta_list = {};
+            bool ap_idle = (esp_wifi_ap_get_sta_list(&sta_list) == ESP_OK && sta_list.num == 0);
+            int64_t now_ms = esp_timer_get_time() / 1000;
+            if (!ap_idle || !nvs_wifi_connect_has_sta_config()) {
+                ap_idle_since_ms = now_ms;
+            } else if (ap_idle_since_ms == 0) {
+                ap_idle_since_ms = now_ms;
+            } else if ((now_ms - ap_idle_since_ms) >= AP_FALLBACK_RETRY_MS) {
+                ESP_LOGW(TAG, "Configured for STA mode but idle in fallback AP for 5 minutes — restarting to retry WiFi");
+                esp_restart();
+            }
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            continue;
+        }
+
+        ap_idle_since_ms = 0;
+
+        if (mode != WIFI_MODE_STA || !sta_netif) {
+            unhealthy_ticks = 0;
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
@@ -216,10 +248,18 @@ static void network_watchdog_task(void *pvParameters)
         bool ip_ok = (esp_netif_get_ip_info(sta_netif, &ip_info) == ESP_OK) && ip_info.ip.addr != 0;
 
         if (!wifi_ok || !ip_ok) {
-            ESP_LOGW(TAG, "Network lost — reconnecting");
-            esp_wifi_disconnect();
-            vTaskDelay(pdMS_TO_TICKS(500));
-            esp_wifi_connect();
+            // Require 3 consecutive unhealthy checks (15 s) before forcing a
+            // disconnect/reconnect so an in-progress association or slow DHCP
+            // handshake is not aborted every 5 s.
+            if (++unhealthy_ticks >= 3) {
+                ESP_LOGW(TAG, "Network lost — reconnecting");
+                unhealthy_ticks = 0;
+                esp_wifi_disconnect();
+                vTaskDelay(pdMS_TO_TICKS(500));
+                esp_wifi_connect();
+            }
+        } else {
+            unhealthy_ticks = 0;
         }
 
         vTaskDelay(pdMS_TO_TICKS(5000));  // check every 5 seconds
