@@ -28,6 +28,8 @@
 
 #include "gdo.h"
 #include "gdo_settings.h"
+#include "homekit_decl.h"
+#include "homekit_notify.h"
 #include "close_schedule.h"
 #include "request_origin.h"
 #include "clock_sync.h"
@@ -52,6 +54,120 @@ static const char *TAG = "DIAGWEB";
 #define DIAG_WEB_PORT 8080
 #define LOG_BUFFER_CAPACITY (64 * 1024)
 #define DIAG_MDNS_HOSTNAME_PREFIX "gdo-blaq"
+#define DEVICE_NAME_MAX_LEN 32
+#define DEVICE_NAME_NVS_KEY "dev_name"
+
+static char s_device_id[7] = "000000";
+static char s_mdns_host[32] = DIAG_MDNS_HOSTNAME_PREFIX;
+static char s_device_name[DEVICE_NAME_MAX_LEN + 1] = "";
+static bool s_mdns_started = false;
+
+// Trims leading/trailing ASCII whitespace and validates a user-chosen device
+// label. Empty string is accepted (clears the custom label back to the
+// MAC-derived default). Non-empty labels must be 1..DEVICE_NAME_MAX_LEN
+// printable ASCII characters (0x20..0x7e).
+static bool validate_device_name(const char *raw, char *out, size_t out_size)
+{
+    if (!raw || !out || out_size == 0) return false;
+    while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') {
+        ++raw;
+    }
+    size_t len = strlen(raw);
+    while (len > 0 && (raw[len - 1] == ' ' || raw[len - 1] == '\t' ||
+                       raw[len - 1] == '\r' || raw[len - 1] == '\n')) {
+        --len;
+    }
+    if (len == 0) {
+        out[0] = '\0';
+        return true;
+    }
+    if (len > DEVICE_NAME_MAX_LEN || len >= out_size) {
+        return false;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c < 0x20 || c > 0x7e) {
+            return false;
+        }
+    }
+    memcpy(out, raw, len);
+    out[len] = '\0';
+    return true;
+}
+
+static void format_display_name(char *out, size_t out_size)
+{
+    if (!out || out_size == 0) return;
+    if (s_device_name[0] != '\0') {
+        snprintf(out, out_size, "%s", s_device_name);
+    } else {
+        snprintf(out, out_size, "Garage Door %s", s_device_id);
+    }
+}
+
+static void init_device_identity(void)
+{
+    uint8_t mac[8] = {0};
+    if (esp_efuse_mac_get_default(mac) == ESP_OK) {
+        snprintf(s_device_id, sizeof(s_device_id), "%02X%02X%02X", mac[3], mac[4], mac[5]);
+        snprintf(s_mdns_host, sizeof(s_mdns_host), "%s-%02x%02x%02x",
+                 DIAG_MDNS_HOSTNAME_PREFIX, mac[3], mac[4], mac[5]);
+    }
+    nvs_handle_t handle;
+    if (nvs_open("gdo_admin", NVS_READONLY, &handle) == ESP_OK) {
+        char stored_name[DEVICE_NAME_MAX_LEN + 1] = {0};
+        size_t name_len = sizeof(stored_name);
+        if (nvs_get_str(handle, DEVICE_NAME_NVS_KEY, stored_name, &name_len) == ESP_OK &&
+            validate_device_name(stored_name, s_device_name, sizeof(s_device_name))) {
+            // Loaded valid custom label.
+        } else {
+            s_device_name[0] = '\0';
+        }
+        nvs_close(handle);
+    }
+}
+
+// Safely copies at most max_src bytes (stopping at NUL) from src into dst,
+// escaping characters that would break a JSON string literal.
+static void json_escape_copy(const char *src, size_t max_src, char *dst, size_t dst_size)
+{
+    if (!dst || dst_size == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t o = 0;
+    for (size_t i = 0; i < max_src && src[i] != '\0'; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        const char *esc = nullptr;
+        char ubuf[8];
+        switch (c) {
+            case '"':  esc = "\\\""; break;
+            case '\\': esc = "\\\\"; break;
+            case '\b': esc = "\\b";  break;
+            case '\f': esc = "\\f";  break;
+            case '\n': esc = "\\n";  break;
+            case '\r': esc = "\\r";  break;
+            case '\t': esc = "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    snprintf(ubuf, sizeof(ubuf), "\\u%04x", c);
+                    esc = ubuf;
+                }
+                break;
+        }
+        if (esc) {
+            size_t elen = strlen(esc);
+            if (o + elen >= dst_size) break;
+            memcpy(dst + o, esc, elen);
+            o += elen;
+        } else {
+            if (o + 1 >= dst_size) break;
+            dst[o++] = (char)c;
+        }
+    }
+    dst[o] = '\0';
+}
 
 // Persistent so diag_webserver_restart() can stop and recreate it after a
 // WiFi bounce - the underlying httpd socket doesn't reliably survive an
@@ -206,7 +322,9 @@ static bool authorize_mutation(httpd_req_t *req)
         return false;
     }
     uint8_t candidate[sizeof(s_admin_pw_hash)];
-    if (!hash_admin_password(supplied, strlen(supplied), s_admin_pw_salt, s_admin_pw_iterations, candidate)) {
+    bool hashed = hash_admin_password(supplied, strlen(supplied), s_admin_pw_salt, s_admin_pw_iterations, candidate);
+    for (volatile char *p = supplied; p < supplied + sizeof(supplied); ++p) *p = 0;
+    if (!hashed) {
         // Fail closed: an uninitialised candidate must never be compared.
         httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Admin password could not be verified");
         return false;
@@ -678,17 +796,27 @@ static esp_err_t auto_close_settings_post_handler(httpd_req_t *req)
     }
     buf[received] = '\0';
 
-    bool enabled = (strstr(buf, "enabled=1") != nullptr);
+    char flag[4] = {0};
+    bool enabled = form_get_param(buf, "enabled", flag, sizeof(flag)) &&
+                   flag[0] == '1' && flag[1] == '\0';
 
-    uint32_t minutes = 60;
-    const char *m = strstr(buf, "minutes=");
-    if (m) {
-        minutes = (uint32_t)strtoul(m + strlen("minutes="), nullptr, 10);
-    }
-    if (minutes == 0 || minutes > 1440) {
+    char min_str[16] = {0};
+    if (!form_get_param(buf, "minutes", min_str, sizeof(min_str)) || min_str[0] == '\0') {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Minutes must be between 1 and 1440");
         return ESP_FAIL;
     }
+    for (size_t i = 0; min_str[i] != '\0'; ++i) {
+        if (min_str[i] < '0' || min_str[i] > '9') {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Minutes must be between 1 and 1440");
+            return ESP_FAIL;
+        }
+    }
+    unsigned long parsed = strtoul(min_str, nullptr, 10);
+    if (parsed == 0 || parsed > 1440) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Minutes must be between 1 and 1440");
+        return ESP_FAIL;
+    }
+    uint32_t minutes = (uint32_t)parsed;
 
     if (gdo_set_auto_close_timeout_ms(minutes * 60000u) != ESP_OK ||
         gdo_set_auto_close_enabled(enabled) != ESP_OK) {
@@ -725,7 +853,13 @@ static esp_err_t pre_close_buzzer_post_handler(httpd_req_t *req)
         received += n;
     }
     buf[received] = '\0';
-    bool enabled = (strstr(buf, "enabled=1") != nullptr);
+    char flag[4] = {0};
+    if (!form_get_param(buf, "enabled", flag, sizeof(flag)) ||
+        ((flag[0] != '0' && flag[0] != '1') || flag[1] != '\0')) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request body");
+        return ESP_FAIL;
+    }
+    bool enabled = (flag[0] == '1');
     if (gdo_set_pre_close_buzzer(enabled) != ESP_OK) {
         httpd_resp_send_500(req);
         return ESP_FAIL;
@@ -786,6 +920,318 @@ static esp_err_t close_schedule_post_handler(httpd_req_t *req)
     return httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
 }
 
+// Body: application/x-www-form-urlencoded, e.g. "name=Single%20Garage%20Door".
+// Empty value clears the custom label back to the MAC-derived default.
+static esp_err_t device_name_post_handler(httpd_req_t *req)
+{
+    if (!authorize_mutation(req)) return ESP_FAIL;
+    char buf[192] = {0};
+    int len = req->content_len;
+    if (len <= 0 || len >= (int)sizeof(buf)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request body");
+        return ESP_FAIL;
+    }
+
+    int received = 0;
+    while (received < len) {
+        int n = httpd_req_recv(req, buf + received, len - received);
+        if (n <= 0) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Failed to read body");
+            return ESP_FAIL;
+        }
+        received += n;
+    }
+    buf[received] = '\0';
+
+    char raw_name[DEVICE_NAME_MAX_LEN * 2 + 1] = {0};
+    if (!form_get_param(buf, "name", raw_name, sizeof(raw_name))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid or missing name parameter");
+        return ESP_FAIL;
+    }
+
+    char cleaned[DEVICE_NAME_MAX_LEN + 1] = {0};
+    if (!validate_device_name(raw_name, cleaned, sizeof(cleaned))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "Label must be 0-32 printable ASCII characters");
+        return ESP_FAIL;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("gdo_admin", NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        if (cleaned[0] != '\0') {
+            err = nvs_set_str(handle, DEVICE_NAME_NVS_KEY, cleaned);
+        } else {
+            err = nvs_erase_key(handle, DEVICE_NAME_NVS_KEY);
+            if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+        }
+        if (err == ESP_OK) err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (err != ESP_OK) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+
+    snprintf(s_device_name, sizeof(s_device_name), "%s", cleaned);
+
+    char display_name[48];
+    format_display_name(display_name, sizeof(display_name));
+    if (s_mdns_started) {
+        mdns_instance_name_set(display_name);
+        mdns_service_instance_name_set("_http", "_tcp", display_name);
+    }
+    activity_record("settings", cleaned[0] ? "Device label saved" : "Device label reset");
+    ESP_LOGI(TAG, "Device label updated via web: '%s'", display_name);
+
+    char disp_esc[96], custom_esc[96], resp[256];
+    json_escape_copy(display_name, sizeof(display_name), disp_esc, sizeof(disp_esc));
+    json_escape_copy(s_device_name, sizeof(s_device_name), custom_esc, sizeof(custom_esc));
+    int n = snprintf(resp, sizeof(resp), "{\"device_name\":\"%s\",\"custom_name\":\"%s\"}",
+                     disp_esc, custom_esc);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, resp, (n > 0 && (size_t)n < sizeof(resp)) ? n : HTTPD_RESP_USE_STRLEN);
+}
+
+static bool read_small_form_body(httpd_req_t *req, char *buf, size_t buf_size)
+{
+    int len = req->content_len;
+    if (len <= 0 || (size_t)len >= buf_size) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request body");
+        return false;
+    }
+    int received = 0;
+    while (received < len) {
+        int n = httpd_req_recv(req, buf + received, len - received);
+        if (n <= 0) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Failed to read body");
+            return false;
+        }
+        received += n;
+    }
+    buf[received] = '\0';
+    return true;
+}
+
+// Body: "action=open" or "action=close"
+static esp_err_t control_door_post_handler(httpd_req_t *req)
+{
+    if (!authorize_mutation(req)) return ESP_FAIL;
+    char buf[32] = {0};
+    if (!read_small_form_body(req, buf, sizeof(buf))) return ESP_FAIL;
+
+    char action[16] = {0};
+    if (!form_get_param(buf, "action", action, sizeof(action))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing action");
+        return ESP_FAIL;
+    }
+    bool open_req = (strcmp(action, "open") == 0);
+    bool close_req = (strcmp(action, "close") == 0);
+    if (!open_req && !close_req) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Action must be open or close");
+        return ESP_FAIL;
+    }
+
+    gdo_status_t st = {};
+    if (gdo_get_status(&st) != ESP_OK || !st.synced) {
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, "text/plain");
+        httpd_resp_send(req, "Opener is not synced yet", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+
+    if (close_req && st.obstruction != GDO_OBSTRUCTION_STATE_CLEAR) {
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, "text/plain");
+        httpd_resp_send(req,
+                        st.obstruction == GDO_OBSTRUCTION_STATE_OBSTRUCTED
+                            ? "Obstruction sensor is blocked"
+                            : "Obstruction sensor is not clear yet",
+                        HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+
+    ESP_LOGI(TAG, "Door %s requested via web", open_req ? "open" : "close");
+    esp_err_t err = open_req ? gdo_control_open() : gdo_control_close();
+    if (err == ESP_ERR_INVALID_STATE) {
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, "text/plain");
+        httpd_resp_send(req, "A door close warning is already in progress", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Door %s via web failed: %s", open_req ? "open" : "close", esp_err_to_name(err));
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+
+    activity_record("web", open_req ? "Door open requested" : "Door close requested");
+    notify_homekit_target_door_state_change(open_req ? TGT_OPEN : TGT_CLOSED);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_send(req, open_req ? "Opening" : "Closing", HTTPD_RESP_USE_STRLEN);
+}
+
+// Body: "state=on", "state=off", or "state=toggle"
+static esp_err_t control_light_post_handler(httpd_req_t *req)
+{
+    if (!authorize_mutation(req)) return ESP_FAIL;
+    char buf[32] = {0};
+    if (!read_small_form_body(req, buf, sizeof(buf))) return ESP_FAIL;
+
+    char state[16] = {0};
+    if (!form_get_param(buf, "state", state, sizeof(state))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing state");
+        return ESP_FAIL;
+    }
+    bool want_on = (strcmp(state, "on") == 0);
+    bool want_off = (strcmp(state, "off") == 0);
+    bool want_toggle = (strcmp(state, "toggle") == 0);
+    if (!want_on && !want_off && !want_toggle) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "State must be on, off, or toggle");
+        return ESP_FAIL;
+    }
+
+    gdo_status_t st = {};
+    if (gdo_get_status(&st) != ESP_OK || !st.synced) {
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, "text/plain");
+        httpd_resp_send(req, "Opener is not synced yet", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+
+    esp_err_t err = want_on ? gdo_light_on() : want_off ? gdo_light_off() : gdo_light_toggle();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Light %s via web failed: %s", state, esp_err_to_name(err));
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+
+    activity_record("web", want_on ? "Light turned on" : want_off ? "Light turned off" : "Light toggled");
+    ESP_LOGI(TAG, "Light %s requested via web", state);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
+}
+
+// Body: "state=lock" or "state=unlock"
+static esp_err_t control_lock_post_handler(httpd_req_t *req)
+{
+    if (!authorize_mutation(req)) return ESP_FAIL;
+    char buf[32] = {0};
+    if (!read_small_form_body(req, buf, sizeof(buf))) return ESP_FAIL;
+
+    char state[16] = {0};
+    if (!form_get_param(buf, "state", state, sizeof(state))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing state");
+        return ESP_FAIL;
+    }
+    bool want_lock = (strcmp(state, "lock") == 0);
+    bool want_unlock = (strcmp(state, "unlock") == 0);
+    if (!want_lock && !want_unlock) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "State must be lock or unlock");
+        return ESP_FAIL;
+    }
+
+    gdo_status_t st = {};
+    if (gdo_get_status(&st) != ESP_OK || !st.synced) {
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, "text/plain");
+        httpd_resp_send(req, "Opener is not synced yet", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+
+    esp_err_t err = want_lock ? gdo_lock() : gdo_unlock();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Lock %s via web failed: %s", state, esp_err_to_name(err));
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+
+    activity_record("web", want_lock ? "Remotes locked" : "Remotes unlocked");
+    ESP_LOGI(TAG, "Lock %s requested via web", state);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
+}
+
+// Discovers sibling blaQ diagnostics servers on the LAN via mDNS so the web UI
+// can offer one-click switching between multiple garage doors.
+static esp_err_t peers_get_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json");
+    if (!s_mdns_started || s_ota_upload_in_progress) {
+        return httpd_resp_send(req, "{\"peers\":[]}", HTTPD_RESP_USE_STRLEN);
+    }
+
+    mdns_result_t *results = nullptr;
+    esp_err_t err = mdns_query_ptr("_http", "_tcp", 600, 16, &results);
+    if (err != ESP_OK || !results) {
+        if (results) mdns_query_results_free(results);
+        return httpd_resp_send(req, "{\"peers\":[]}", HTTPD_RESP_USE_STRLEN);
+    }
+
+    char out[1536];
+    size_t pos = 0;
+    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "{\"peers\":[");
+    int count = 0;
+    char seen_hosts[8][40] = {};
+
+    for (mdns_result_t *r = results; r && count < 8; r = r->next) {
+        bool is_blaq = false;
+        if (r->hostname && strncasecmp(r->hostname, DIAG_MDNS_HOSTNAME_PREFIX,
+                                       strlen(DIAG_MDNS_HOSTNAME_PREFIX)) == 0) {
+            is_blaq = true;
+        }
+        for (size_t i = 0; !is_blaq && i < r->txt_count; ++i) {
+            if (r->txt[i].key && r->txt[i].value &&
+                strcmp(r->txt[i].key, "app") == 0 &&
+                strcmp(r->txt[i].value, "gdo-blaq") == 0) {
+                is_blaq = true;
+            }
+        }
+        if (!is_blaq || !r->hostname || r->hostname[0] == '\0') continue;
+        if (strcasecmp(r->hostname, s_mdns_host) == 0) continue;
+
+        bool dup = false;
+        for (int j = 0; j < count; ++j) {
+            if (strcasecmp(seen_hosts[j], r->hostname) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+
+        char ip_str[16] = "";
+        for (mdns_ip_addr_t *a = r->addr; a; a = a->next) {
+            if (a->addr.type == ESP_IPADDR_TYPE_V4) {
+                snprintf(ip_str, sizeof(ip_str), IPSTR, IP2STR(&a->addr.u_addr.ip4));
+                break;
+            }
+        }
+
+        const char *label = (r->instance_name && r->instance_name[0]) ? r->instance_name : r->hostname;
+        char name_esc[96], host_esc[80];
+        json_escape_copy(label, 64, name_esc, sizeof(name_esc));
+        json_escape_copy(r->hostname, 48, host_esc, sizeof(host_esc));
+
+        char item[256];
+        int n = snprintf(item, sizeof(item),
+                         "%s{\"name\":\"%s\",\"hostname\":\"%s.local\",\"ip\":\"%s\",\"port\":%u}",
+                         count > 0 ? "," : "",
+                         name_esc, host_esc, ip_str,
+                         (unsigned)(r->port ? r->port : DIAG_WEB_PORT));
+        if (n <= 0 || (size_t)n >= sizeof(item) || pos + (size_t)n + 4 >= sizeof(out)) {
+            break;
+        }
+        memcpy(out + pos, item, (size_t)n);
+        pos += (size_t)n;
+        snprintf(seen_hosts[count], sizeof(seen_hosts[count]), "%s", r->hostname);
+        ++count;
+    }
+
+    mdns_query_results_free(results);
+    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "]}");
+    return httpd_resp_send(req, out, (ssize_t)pos);
+}
+
 static esp_err_t favicon_get_handler(httpd_req_t *req)
 {
     // No actual icon - just answer with an empty 204 instead of a 404 so
@@ -800,54 +1246,98 @@ static esp_err_t root_get_handler(httpd_req_t *req)
     static const char *page =
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>GDO Diagnostics</title>"
+        "<title>GDO blaQ</title>"
+        "<link rel='icon' href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232563EB' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 10.5L12 4l9 6.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z'/%3E%3Cpath d='M7 21v-8h10v8M7 16h10M7 18.5h10'/%3E%3C/svg%3E\">"
         "<style>"
         ":root{"
-        "  --bg:#F4F6F8; --surface:#FFFFFF; --ink:#1B222B; --muted:#5C6773; --line:#E1E6EB;"
-        "  --accent:#2B6CB0; --accent-soft:#EAF1FA;"
-        "  --good:#2F9E64; --good-soft:#E6F5EC;"
-        "  --warn:#C98A1A; --warn-soft:#FBF0DD;"
-        "  --bad:#D64545; --bad-soft:#FBEAEA;"
-        "  --radius:8px;"
+        "  --bg:#F2F5F9; --surface:#FFFFFF; --surface-2:#F8FAFC; --ink:#151C26; --muted:#5B6777; --line:#DFE6EE;"
+        "  --accent:#2563EB; --accent-soft:#EBF2FF;"
+        "  --good:#1E9E63; --good-soft:#E4F7EE;"
+        "  --warn:#C98212; --warn-soft:#FEF3DC;"
+        "  --bad:#DC3E42; --bad-soft:#FDECEC;"
+        "  --shadow:0 1px 2px rgba(15,23,42,.05),0 1px 1px rgba(15,23,42,.03);"
+        "  --radius:12px;"
         "}"
         "@media (prefers-color-scheme: dark){"
         "  :root{"
-        "    --bg:#14181D; --surface:#1C222A; --ink:#E7ECF2; --muted:#93A0AE; --line:#2A323C;"
-        "    --accent:#5B9BD9; --accent-soft:#1E2C3A;"
-        "    --good:#49C285; --good-soft:#173327;"
-        "    --warn:#E0A94A; --warn-soft:#3A2D14;"
-        "    --bad:#E8696F; --bad-soft:#3A1E20;"
+        "    --bg:#0F141B; --surface:#171E28; --surface-2:#1D2633; --ink:#EAF0F7; --muted:#91A0B2; --line:#273242;"
+        "    --accent:#5B9BFF; --accent-soft:#1B2A42;"
+        "    --good:#3ECF8E; --good-soft:#143227;"
+        "    --warn:#F0B24C; --warn-soft:#382B13;"
+        "    --bad:#F06D73; --bad-soft:#3A1D22;"
+        "    --shadow:0 1px 3px rgba(0,0,0,.3);"
         "  }"
         "}"
         "*{box-sizing:border-box;}"
-        "body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif;padding:20px 16px 48px;max-width:920px;margin-inline:auto;}"
+        "body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif;padding:20px 16px 56px;max-width:960px;margin-inline:auto;-webkit-font-smoothing:antialiased;}"
         ".mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;}"
-        "header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:20px;flex-wrap:wrap;}"
-        "header h1{font-size:19px;font-weight:650;margin:0;letter-spacing:-0.01em;}"
-        "header .sub{color:var(--muted);font-size:13px;margin-top:2px;}"
-        "header .id{text-align:right;font-size:12px;color:var(--muted);}"
-        "header .id .mono{color:var(--ink);font-size:12.5px;}"
+        "header{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:14px;flex-wrap:wrap;}"
+        ".titlebar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}"
+        "header h1{font-size:21px;font-weight:700;margin:0;letter-spacing:-0.02em;}"
+        ".iconbtn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border-radius:7px;border:1px solid var(--line);background:var(--surface);color:var(--muted);cursor:pointer;}"
+        ".iconbtn:hover{border-color:var(--accent);color:var(--accent);}"
+        "header .sub{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--muted);font-size:12.5px;margin-top:4px;}"
+        "header .sub a{color:var(--accent);text-decoration:none;font-weight:500;}"
+        "header .sub a:hover{text-decoration:underline;}"
+        "header .id{display:flex;flex-direction:column;align-items:flex-end;gap:5px;font-size:12px;color:var(--muted);}"
+        ".hdrbadges{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;}"
+        ".chip{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:600;border:1px solid var(--line);background:var(--surface);color:var(--muted);cursor:pointer;}"
+        ".chip:hover{border-color:var(--accent);color:var(--accent);}"
+        ".chip.unlocked{background:var(--good-soft);border-color:transparent;color:var(--good);}"
+        ".peerbar{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-bottom:16px;padding:8px 12px;background:var(--surface);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow);}"
+        ".peerbar .plabel{font-size:11px;font-weight:650;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);margin-right:2px;}"
+        ".peer{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12.5px;font-weight:600;text-decoration:none;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);transition:border-color .15s,background .15s;}"
+        ".peer:hover{border-color:var(--accent);color:var(--accent);}"
+        ".peer.active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);cursor:default;}"
+        ".peer .dot{width:7px;height:7px;border-radius:50%;background:currentColor;}"
+        ".peerbar .spacer{flex:1;}"
+        ".peeract{font-size:11.5px;padding:3px 8px;border-radius:6px;}"
+        ".banner{background:var(--warn-soft);border:1px solid var(--warn);color:var(--ink);border-radius:var(--radius);padding:13px 16px;margin-bottom:14px;display:none;}"
+        ".banner h2{font-size:13px;font-weight:700;margin:0 0 4px;color:var(--warn);}"
+        ".banner p{margin:0 0 10px;font-size:13px;line-height:1.45;}"
+        ".banner.bad{background:var(--bad-soft);border-color:var(--bad);}"
+        ".banner.bad h2{color:var(--bad);}"
+        ".banner.info{background:var(--accent-soft);border-color:var(--accent);}"
+        ".banner.info h2{color:var(--accent);}"
         ".grid{display:grid;grid-template-columns:1fr;gap:14px;}"
-        "@media (min-width:720px){.grid{grid-template-columns:1fr 1fr;} .grid>.full{grid-column:1 / -1;}}"
-        ".card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;}"
-        ".card h2{font-size:11px;font-weight:650;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);margin:0 0 12px;}"
-        ".row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid var(--line);}"
+        "@media (min-width:740px){.grid{grid-template-columns:1fr 1fr;} .grid>.full{grid-column:1 / -1;}}"
+        ".card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow);}"
+        ".card h2{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.07em;color:var(--muted);margin:0 0 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;}"
+        ".row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--line);}"
         ".row:last-child{border-bottom:none;}"
         ".row .label{display:flex;align-items:center;gap:9px;font-size:13.5px;color:var(--ink);}"
-        ".row .label .ic{width:16px;text-align:center;color:var(--muted);font-size:13px;}"
-        ".row .value{font-size:13px;color:var(--muted);}"
+        ".row .label .ic{width:17px;height:17px;display:inline-flex;align-items:center;justify-content:center;color:var(--muted);flex:none;}"
+        ".row .value{font-size:13px;color:var(--muted);text-align:right;}"
         ".row .value.mono{color:var(--ink);}"
-        ".pill{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap;}"
+        ".row .value.warn{color:var(--warn);font-weight:650;}"
+        ".pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:650;white-space:nowrap;}"
         ".pill::before{content:\"\";width:6px;height:6px;border-radius:50%;background:currentColor;}"
         ".pill.good{background:var(--good-soft);color:var(--good);}"
         ".pill.warn{background:var(--warn-soft);color:var(--warn);}"
         ".pill.bad{background:var(--bad-soft);color:var(--bad);}"
         ".pill.neutral{background:var(--accent-soft);color:var(--accent);}"
         ".pill.off{background:var(--line);color:var(--muted);}"
-        ".overview{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;}"
-        ".tile{border:1px solid var(--line);border-radius:var(--radius);padding:12px;text-align:center;}"
-        ".tile .ic{font-size:20px;margin-bottom:6px;}"
-        ".tile .name{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:0.05em;margin-bottom:6px;}"
+        ".pill.live::before{animation:pulse 2s infinite;}"
+        "@keyframes pulse{0%,100%{opacity:1;}50%{opacity:.35;}}"
+        ".overview{display:grid;grid-template-columns:1fr;gap:12px;}"
+        "@media (min-width:540px){.overview{grid-template-columns:repeat(3,1fr);}}"
+        ".tile{background:var(--surface-2);border:1px solid var(--line);border-radius:10px;padding:16px 14px 14px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:8px;transition:border-color .15s,background .15s;}"
+        ".tile.lit{border-color:var(--warn);background:var(--warn-soft);}"
+        ".tile.open{border-color:var(--accent);}"
+        ".tile.moving{border-color:var(--warn);}"
+        ".tile .svgbox{width:38px;height:38px;display:flex;align-items:center;justify-content:center;color:var(--muted);}"
+        ".tile.lit .svgbox{color:var(--warn);}"
+        ".tile.open .svgbox{color:var(--accent);}"
+        ".tile.closed .svgbox{color:var(--good);}"
+        ".tile.locked .svgbox{color:var(--good);}"
+        ".tile .name{font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:0.06em;}"
+        ".tile .actbtn{width:100%;margin-top:4px;padding:7px 10px;font-size:12.5px;}"
+        ".tile .actmsg{font-size:11.5px;color:var(--muted);min-height:15px;}"
+        ".sig{display:inline-flex;align-items:flex-end;gap:2px;height:12px;margin-right:6px;vertical-align:middle;}"
+        ".sig i{display:block;width:3px;border-radius:1px;background:var(--line);}"
+        ".sig i.on{background:var(--good);}"
+        ".sig.mid i.on{background:var(--warn);}"
+        ".sig.low i.on{background:var(--bad);}"
         ".switch{position:relative;display:inline-block;width:40px;height:23px;flex:none;}"
         ".switch input{opacity:0;width:0;height:0;}"
         ".switch .track{position:absolute;inset:0;background:var(--line);border-radius:999px;cursor:pointer;transition:background .15s ease;}"
@@ -855,59 +1345,93 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         ".switch input:checked+.track{background:var(--accent);}"
         ".switch input:checked+.track::before{transform:translateX(17px);}"
         ".switch input:focus-visible+.track{outline:2px solid var(--accent);outline-offset:2px;}"
-        "@media (prefers-reduced-motion:reduce){.switch .track,.switch .track::before{transition:none;}}"
-        "button{font-family:inherit;font-size:13px;font-weight:600;border-radius:6px;padding:7px 14px;cursor:pointer;border:1px solid var(--line);background:var(--surface);color:var(--ink);}"
-        "button:hover{border-color:var(--accent);}"
+        "@media (prefers-reduced-motion:reduce){.switch .track,.switch .track::before,.pill.live::before{transition:none;animation:none;}}"
+        "button{font-family:inherit;font-size:13px;font-weight:600;border-radius:7px;padding:7px 13px;cursor:pointer;border:1px solid var(--line);background:var(--surface);color:var(--ink);transition:border-color .15s,background .15s,opacity .15s;}"
+        "button:hover:not(:disabled){border-color:var(--accent);}"
         "button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}"
         "button.primary{background:var(--accent);border-color:var(--accent);color:#fff;}"
-        "button.primary:hover{filter:brightness(1.08);}"
+        "button.primary:hover:not(:disabled){filter:brightness(1.08);}"
         "button.ghost-danger{background:transparent;border-color:var(--bad);color:var(--bad);}"
-        "button.ghost-danger:hover{background:var(--bad-soft);}"
+        "button.ghost-danger:hover:not(:disabled){background:var(--bad-soft);}"
         "button:disabled{opacity:.45;cursor:not-allowed;}"
-        "input[type=\"number\"],input[type=\"time\"],input[type=\"text\"],input[type=\"file\"],input[type=\"password\"]{font-family:inherit;font-size:13px;border:1px solid var(--line);border-radius:6px;padding:6px 9px;background:var(--bg);color:var(--ink);}"
-        "input[type=\"number\"]{width:64px;}"
-        "input[type=\"text\"]{width:190px;}"
-        "input[type=\"password\"]{width:100%;box-sizing:border-box;margin-top:8px;}"
-        "#pwPromptOverlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:1000;align-items:center;justify-content:center;}"
-        "#pwPromptOverlay .card{width:280px;max-width:calc(100vw - 32px);}"
+        "input[type=\"number\"],input[type=\"time\"],input[type=\"text\"],input[type=\"search\"],input[type=\"file\"],input[type=\"password\"],select{font-family:inherit;font-size:13px;border:1px solid var(--line);border-radius:7px;padding:6px 9px;background:var(--surface-2);color:var(--ink);}"
+        "input[type=\"number\"]{width:68px;}"
+        "input[type=\"text\"]{width:196px;max-width:100%;}"
+        "select{max-width:220px;}"
+        "input[type=\"password\"]{width:100%;margin-top:8px;}"
+        "#pwPromptOverlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);backdrop-filter:blur(2px);z-index:1000;align-items:center;justify-content:center;padding:16px;}"
+        "#pwPromptOverlay .card{width:320px;max-width:100%;}"
         "#pwPromptOverlay .btnrow{justify-content:flex-end;margin-top:12px;}"
         ".btnrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}"
         ".hint{font-size:12px;color:var(--muted);margin-top:8px;line-height:1.5;}"
-        ".progress{height:6px;border-radius:999px;background:var(--line);overflow:hidden;margin:10px 0 4px;display:none;}"
-        ".progress>div{height:100%;background:var(--accent);width:0%;}"
-        ".divider{border-top:1px dashed var(--line);margin:14px 0;}"
-        "pre.log{background:var(--ink);color:#B9F2C8;font-size:11.5px;line-height:1.55;padding:12px 14px;border-radius:6px;max-height:320px;overflow:auto;margin:0;white-space:pre-wrap;word-break:break-all;}"
-        "@media (prefers-color-scheme:dark){pre.log{background:#0B0E12;}}"
-        ".logbar{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;gap:10px;flex-wrap:wrap;}"
+        ".dropzone{border:1.5px dashed var(--line);border-radius:8px;padding:10px 12px;background:var(--surface-2);transition:border-color .15s,background .15s;}"
+        ".dropzone.drag{border-color:var(--accent);background:var(--accent-soft);}"
+        ".progress{height:8px;border-radius:999px;background:var(--line);overflow:hidden;margin:10px 0 4px;display:none;}"
+        ".progress>div{height:100%;background:var(--accent);width:0%;transition:width .15s linear;}"
+        ".divider{border-top:1px dashed var(--line);margin:13px 0;}"
+        ".peerlist{display:flex;flex-direction:column;gap:6px;margin-top:6px;}"
+        ".peeritem{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--surface-2);font-size:12.5px;}"
+        ".peeritem a{color:var(--accent);font-weight:600;text-decoration:none;}"
+        ".peeritem a:hover{text-decoration:underline;}"
+        ".peeritem .meta{color:var(--muted);font-size:11.5px;}"
+        ".logbar{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;gap:8px;flex-wrap:wrap;}"
+        ".logtools{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px;}"
+        ".logtools input[type=\"search\"]{flex:1;min-width:150px;}"
+        "pre.log{background:#0E131A;color:#C6D4E4;font-size:11.5px;line-height:1.55;padding:12px 14px;border-radius:8px;max-height:360px;overflow:auto;margin:0;white-space:pre-wrap;word-break:break-all;border:1px solid var(--line);}"
+        ".l-err{color:#FF7B82;}"
+        ".l-warn{color:#F5C16C;}"
+        ".l-info{color:#8CE9B5;}"
+        ".l-dbg{color:#8898AC;}"
         "label.chk{display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);cursor:pointer;}"
-        "a.link{color:var(--accent);font-size:12.5px;text-decoration:none;font-weight:600;}"
-        "a.link:hover{text-decoration:underline;}"
         "</style></head><body>"
         "<header>"
         "  <div>"
-        "    <h1>GDO Diagnostics</h1>"
-        "    <div class=\"sub\" id=\"hdrProtocol\">&nbsp;</div>"
+        "    <div class=\"titlebar\">"
+        "      <h1 id=\"hdrTitle\">GDO blaQ</h1>"
+        "      <button class=\"iconbtn\" title=\"Rename device label\" onclick=\"focusDeviceName()\">"
+        "        <svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 20h9\"/><path d=\"M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z\"/></svg>"
+        "      </button>"
+        "    </div>"
+        "    <div class=\"sub\">"
+        "      <span id=\"hdrProtocol\">Loading&hellip;</span>"
+        "      <span>&middot;</span>"
+        "      <a id=\"hdrHostLink\" class=\"mono\" href=\"#\">&hellip;</a>"
+        "    </div>"
         "  </div>"
         "  <div class=\"id\">"
-        "    <div id=\"hdrUptime\">&nbsp;</div>"
-        "    <div class=\"mono\" id=\"hdrVersion\">&nbsp;</div>"
+        "    <div class=\"hdrbadges\">"
+        "      <span id=\"connPill\" class=\"pill off\">Connecting</span>"
+        "      <button id=\"authChip\" class=\"chip\" onclick=\"toggleAuthSession()\" title=\"Admin password session for this tab\">Locked</button>"
+        "    </div>"
+        "    <div><span id=\"hdrUptime\">&nbsp;</span> &middot; <span class=\"mono\" id=\"hdrVersion\">&nbsp;</span></div>"
         "  </div>"
         "</header>"
-        "<div id=\"pwSetupBanner\" class=\"card full\" style=\"display:none\">"
-        "  <h2>Set Admin Password</h2>"
-        "  <p>No admin password is set yet. Set one to enable device controls, firmware updates, and log access.</p>"
-        "  <button onclick=\"setupAdminPassword()\">Set Admin Password</button>"
+        "<div id=\"peerBar\" class=\"peerbar\">"
+        "  <span class=\"plabel\">Doors</span>"
+        "  <span id=\"peerPills\" style=\"display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;\"></span>"
+        "  <span class=\"spacer\"></span>"
+        "  <button class=\"peeract\" onclick=\"scanPeers(true)\" id=\"btnScanPeers\">Scan LAN</button>"
+        "  <button class=\"peeract\" onclick=\"addBookmarkPeer()\">+ Bookmark</button>"
         "</div>"
-        "<div id=\"pairingFaultBanner\" class=\"card full\" style=\"display:none\">"
-        "  <h2>&#9888; Opener Not Syncing</h2>"
-        "  <p>This device has not been able to sync with the garage door opener for a long time. "
-        "It may have lost its pairing - check the opener's paired device list, or re-run Learn "
-        "to pair this device again.</p>"
+        "<div id=\"reconnectBanner\" class=\"banner info\">"
+        "  <h2>Reconnecting&hellip;</h2>"
+        "  <p id=\"reconnectMsg\" style=\"margin:0;\">Waiting for the device to come back online.</p>"
+        "</div>"
+        "<div id=\"pwSetupBanner\" class=\"banner\">"
+        "  <h2>Set Admin Password</h2>"
+        "  <p>No admin password is set yet. Set one to enable door controls, label changes, firmware updates, and log access.</p>"
+        "  <button class=\"primary\" onclick=\"setupAdminPassword()\">Set Admin Password</button>"
+        "</div>"
+        "<div id=\"pairingFaultBanner\" class=\"banner bad\">"
+        "  <h2>Opener Not Syncing</h2>"
+        "  <p style=\"margin:0;\">This device has not been able to sync with the garage door opener for a long time. "
+        "It may have lost its pairing &mdash; check the opener's paired device list, or re-run Learn to pair this device again.</p>"
         "</div>"
         "<div id=\"pwPromptOverlay\">"
         "  <div class=\"card\">"
-        "    <div id=\"pwPromptLabel\">Enter the admin password:</div>"
+        "    <div id=\"pwPromptLabel\" style=\"font-weight:600;font-size:14px;\">Enter the admin password:</div>"
         "    <input type=\"password\" id=\"pwPromptInput\" autocomplete=\"off\">"
+        "    <div class=\"hint\">Remembered for this browser tab only (cleared when closed or locked).</div>"
         "    <div class=\"btnrow\">"
         "      <button onclick=\"pwPromptCancel()\">Cancel</button>"
         "      <button class=\"primary\" onclick=\"pwPromptSubmit()\">OK</button>"
@@ -915,112 +1439,221 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "  </div>"
         "</div>"
         "<div class=\"grid\">"
-        "  <div class=\"card full\"><h2>Recent activity</h2><button onclick=\"loadActivity()\">Load recent events</button><pre id=\"activity\">Authenticate to view recent events.</pre></div>"
-        "  <div class=\"card full\"><h2>Administration</h2><button onclick=\"changePassword()\">Change admin password</button></div>"
         "  <div class=\"card full\">"
-        "    <h2>Overview</h2>"
+        "    <h2>Overview <span id=\"syncBadge\" class=\"hint\" style=\"margin:0;text-transform:none;letter-spacing:0;\"></span></h2>"
         "    <div class=\"overview\">"
-        "      <div class=\"tile\"><div class=\"ic\">&#128274;</div><div class=\"name\">Garage Door</div><span id=\"pillDoor\" class=\"pill off\">&hellip;</span></div>"
-        "      <div class=\"tile\"><div class=\"ic\">&#128161;</div><div class=\"name\">Light</div><span id=\"pillLight\" class=\"pill off\">&hellip;</span></div>"
-        "      <div class=\"tile\"><div class=\"ic\">&#128272;</div><div class=\"name\">Lock</div><span id=\"pillLock\" class=\"pill off\">&hellip;</span></div>"
+        "      <div class=\"tile\" id=\"tileDoor\">"
+        "        <div class=\"svgbox\" id=\"svgDoor\">"
+        "          <svg width=\"34\" height=\"34\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 10.5L12 4l9 6.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z\"/><path d=\"M7 21v-8h10v8\"/><path id=\"svgDoorSlats\" d=\"M7 15.7h10M7 18.4h10\"/></svg>"
+        "        </div>"
+        "        <div class=\"name\">Garage Door</div>"
+        "        <span id=\"pillDoor\" class=\"pill off\">&hellip;</span>"
+        "        <button id=\"btnDoor\" class=\"actbtn\" onclick=\"controlDoor()\" disabled>Door</button>"
+        "        <div id=\"msgDoor\" class=\"actmsg\"></div>"
+        "      </div>"
+        "      <div class=\"tile\" id=\"tileLight\">"
+        "        <div class=\"svgbox\" id=\"svgLight\">"
+        "          <svg width=\"34\" height=\"34\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M9 18h6\"/><path d=\"M10 22h4\"/><path d=\"M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.3h6c0-1 .4-1.8 1-2.3A7 7 0 0 0 12 2z\"/></svg>"
+        "        </div>"
+        "        <div class=\"name\">Light</div>"
+        "        <span id=\"pillLight\" class=\"pill off\">&hellip;</span>"
+        "        <button id=\"btnLight\" class=\"actbtn\" onclick=\"controlLight()\" disabled>Light</button>"
+        "        <div id=\"msgLight\" class=\"actmsg\"></div>"
+        "      </div>"
+        "      <div class=\"tile\" id=\"tileLock\">"
+        "        <div class=\"svgbox\" id=\"svgLock\">"
+        "          <svg width=\"34\" height=\"34\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"5\" y=\"11\" width=\"14\" height=\"10\" rx=\"2\"/><path id=\"svgLockShackle\" d=\"M8 11V7a4 4 0 0 1 8 0v4\"/></svg>"
+        "        </div>"
+        "        <div class=\"name\">Remote Lock</div>"
+        "        <span id=\"pillLock\" class=\"pill off\">&hellip;</span>"
+        "        <button id=\"btnLock\" class=\"actbtn\" onclick=\"controlLock()\" disabled>Lock</button>"
+        "        <div id=\"msgLock\" class=\"actmsg\"></div>"
+        "      </div>"
         "    </div>"
         "  </div>"
         "  <div class=\"card\">"
         "    <h2>Sensors</h2>"
-        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\">&#128225;</span>Motion</div><span id=\"pillMotion\" class=\"pill off\">&hellip;</span></div>"
-        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\">&#9888;</span>Obstruction</div><span id=\"pillObstruction\" class=\"pill off\">&hellip;</span></div>"
-        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\">&#128267;</span>Battery</div><span id=\"pillBattery\" class=\"pill off\">&hellip;</span></div>"
-        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\">&#128257;</span>Openings</div><span id=\"valOpenings\" class=\"value mono\">&hellip;</span></div>"
+        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z\"/><line x1=\"12\" y1=\"9\" x2=\"12\" y2=\"13\"/><line x1=\"12\" y1=\"17\" x2=\"12.01\" y2=\"17\"/></svg></span>Obstruction</div><span id=\"pillObstruction\" class=\"pill off\">&hellip;</span></div>"
+        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M5 12.5a11 11 0 0 1 14 0\"/><path d=\"M8.5 16a6 6 0 0 1 7 0\"/><circle cx=\"12\" cy=\"19\" r=\"1\"/></svg></span>Motion</div><span id=\"pillMotion\" class=\"pill off\">&hellip;</span></div>"
+        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><rect x=\"2\" y=\"7\" width=\"18\" height=\"10\" rx=\"2\"/><line x1=\"22\" y1=\"11\" x2=\"22\" y2=\"13\"/></svg></span>Battery</div><span id=\"pillBattery\" class=\"pill off\">&hellip;</span></div>"
+        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><polyline points=\"17 1 21 5 17 9\"/><path d=\"M3 11V9a4 4 0 0 1 4-4h14\"/><polyline points=\"7 23 3 19 7 15\"/><path d=\"M21 13v2a4 4 0 0 1-4 4H3\"/></svg></span>Openings</div><span id=\"valOpenings\" class=\"value mono\">&hellip;</span></div>"
         "  </div>"
         "  <div class=\"card\">"
         "    <h2>System</h2>"
-        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\">&#128246;</span>WiFi Signal</div><span id=\"valWifi\" class=\"value mono\">&hellip;</span></div>"
-        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\">&#9202;</span>Free Heap</div><span id=\"valHeap\" class=\"value mono\">&hellip;</span></div>"
-        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\">&#128225;</span>HomeKit Sessions</div><span id=\"valHap\" class=\"value mono\">&hellip;</span></div>"
-        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\">&#9878;</span>Last Reset</div><span id=\"valReset\" class=\"value\">&hellip;</span></div>"
-        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\">&#128268;</span>RX Errors</div><span id=\"valRxErr\" class=\"value mono\">&hellip;</span></div>"
-        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\">&#127760;</span>IP Address</div><span id=\"valIp\" class=\"value mono\">&hellip;</span></div>"
+        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M5 12.55a11 11 0 0 1 14.08 0\"/><path d=\"M1.42 9a16 16 0 0 1 21.16 0\"/><path d=\"M8.53 16.11a6 6 0 0 1 6.95 0\"/><circle cx=\"12\" cy=\"20\" r=\"1\"/></svg></span>Wi-Fi Signal</div><span class=\"value mono\"><span id=\"sigBars\" class=\"sig\"><i style=\"height:4px\"></i><i style=\"height:6px\"></i><i style=\"height:9px\"></i><i style=\"height:12px\"></i></span><span id=\"valWifi\">&hellip;</span></span></div>"
+        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><circle cx=\"12\" cy=\"12\" r=\"10\"/><line x1=\"2\" y1=\"12\" x2=\"22\" y2=\"12\"/><path d=\"M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z\"/></svg></span>IP / Host</div><span class=\"value mono\"><span id=\"valIp\">&hellip;</span> <span id=\"valDevId\" style=\"color:var(--muted)\"></span></span></div>"
+        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z\"/></svg></span>HomeKit Sessions</div><span id=\"valHap\" class=\"value mono\">&hellip;</span></div>"
+        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"2\"/><rect x=\"9\" y=\"9\" width=\"6\" height=\"6\"/></svg></span>Free Heap</div><span id=\"valHeap\" class=\"value mono\">&hellip;</span></div>"
+        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><polyline points=\"22 12 18 12 15 21 9 3 6 12 2 12\"/></svg></span>RX Errors</div><span id=\"valRxErr\" class=\"value mono\">&hellip;</span></div>"
+        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><polyline points=\"1 4 1 10 7 10\"/><path d=\"M3.51 15a9 9 0 1 0 2.13-9.36L1 10\"/></svg></span>Last Reset</div><span id=\"valReset\" class=\"value\">&hellip;</span></div>"
         "  </div>"
         "  <div class=\"card\">"
         "    <h2>Auto-Close</h2>"
         "    <div class=\"row\">"
-        "      <div class=\"label\"><span class=\"ic\">&#8635;</span>Enabled</div>"
+        "      <div class=\"label\">Enabled</div>"
         "      <label class=\"switch\"><input type=\"checkbox\" id=\"acEnabled\"><span class=\"track\"></span></label>"
         "    </div>"
         "    <div class=\"row\">"
-        "      <div class=\"label\"><span class=\"ic\">&#9201;</span>Close after</div>"
-        "      <span class=\"value mono\"><input type=\"number\" id=\"acMinutes\" min=\"1\" value=\"60\"> min</span>"
+        "      <div class=\"label\">Close after</div>"
+        "      <span class=\"value mono\"><input type=\"number\" id=\"acMinutes\" min=\"1\" max=\"1440\" value=\"60\"> min</span>"
         "    </div>"
         "    <div class=\"row\">"
-        "      <div class=\"label\"><span class=\"ic\">&#128276;</span>Beep before closing</div>"
+        "      <div class=\"label\">Beep before closing</div>"
         "      <label class=\"switch\"><input type=\"checkbox\" id=\"pcBuzzer\" checked onchange=\"savePreCloseBuzzer(this)\"><span class=\"track\"></span></label>"
         "    </div>"
-        "    <div class=\"hint\">Applies to closes started by the Home app, auto-close and scheduled close. Off keeps the 5-second light warning and cancel window, just without the sound.</div>"
+        "    <div class=\"hint\">Applies to closes from HomeKit, this dashboard, auto-close, and scheduled close. Turning beep off keeps the 5-second light warning and cancel window.</div>"
         "    <div class=\"divider\"></div>"
         "    <div class=\"btnrow\">"
         "      <button class=\"primary\" onclick=\"saveAutoClose()\">Save</button>"
         "      <button onclick=\"refreshAutoCloseFields()\">Refresh</button>"
-        "      <span id=\"acStatus\" class=\"hint\"></span>"
+        "      <span id=\"acStatus\" class=\"hint\" style=\"margin:0;\"></span>"
         "    </div>"
         "    <div id=\"acCountdown\" class=\"hint\"></div>"
         "  </div>"
         "  <div class=\"card\">"
         "    <h2>Scheduled Close</h2>"
         "    <div class=\"row\">"
-        "      <div class=\"label\"><span class=\"ic\">&#128337;</span>Enabled</div>"
+        "      <div class=\"label\">Enabled</div>"
         "      <label class=\"switch\"><input type=\"checkbox\" id=\"scEnabled\"><span class=\"track\"></span></label>"
         "    </div>"
         "    <div class=\"row\">"
-        "      <div class=\"label\"><span class=\"ic\">&#9200;</span>Close at</div>"
+        "      <div class=\"label\">Close at</div>"
         "      <span class=\"value mono\"><input type=\"time\" id=\"scTime\" value=\"23:00\"></span>"
         "    </div>"
         "    <div class=\"row\">"
-        "      <div class=\"label\"><span class=\"ic\">&#127758;</span>Timezone</div>"
-        "      <span class=\"value mono\"><input type=\"text\" id=\"scTz\" maxlength=\"63\" placeholder=\"PST8PDT,M3.2.0,M11.1.0\"></span>"
+        "      <div class=\"label\">Timezone</div>"
+        "      <select id=\"scTzPreset\" onchange=\"onTzPresetChange()\">"
+        "        <option value=\"EST5EDT,M3.2.0,M11.1.0\">US Eastern (New York)</option>"
+        "        <option value=\"CST6CDT,M3.2.0,M11.1.0\">US Central (Chicago)</option>"
+        "        <option value=\"MST7MDT,M3.2.0,M11.1.0\">US Mountain (Denver)</option>"
+        "        <option value=\"MST7\">Arizona (Phoenix, no DST)</option>"
+        "        <option value=\"PST8PDT,M3.2.0,M11.1.0\">US Pacific (Los Angeles)</option>"
+        "        <option value=\"AKST9AKDT,M3.2.0,M11.1.0\">Alaska (Anchorage)</option>"
+        "        <option value=\"HST10\">Hawaii (Honolulu)</option>"
+        "        <option value=\"GMT0BST,M3.5.0/1,M10.5.0\">UK (London)</option>"
+        "        <option value=\"CET-1CEST,M3.5.0,M10.5.0/3\">Central Europe (Paris/Berlin)</option>"
+        "        <option value=\"AEST-10AEDT,M10.1.0,M4.1.0/3\">Australia Eastern (Sydney)</option>"
+        "        <option value=\"AWST-8\">Australia Western (Perth)</option>"
+        "        <option value=\"NZST-12NZDT,M9.5.0,M4.1.0/3\">New Zealand (Auckland)</option>"
+        "        <option value=\"UTC0\">UTC</option>"
+        "        <option value=\"__custom__\">Custom POSIX TZ&hellip;</option>"
+        "      </select>"
+        "    </div>"
+        "    <div class=\"row\" id=\"scTzCustomRow\" style=\"display:none;\">"
+        "      <div class=\"label\">POSIX TZ</div>"
+        "      <span class=\"value mono\"><input type=\"text\" id=\"scTz\" maxlength=\"63\" placeholder=\"EST5EDT,M3.2.0,M11.1.0\"></span>"
         "    </div>"
         "    <div class=\"divider\"></div>"
         "    <div class=\"btnrow\">"
         "      <button class=\"primary\" onclick=\"saveSchedule()\">Save</button>"
-        "      <button onclick=\"useBrowserTz()\">Use browser timezone</button>"
-        "      <span id=\"scStatus\" class=\"hint\"></span>"
+        "      <button onclick=\"useBrowserTz()\">Detect timezone</button>"
+        "      <span id=\"scStatus\" class=\"hint\" style=\"margin:0;\"></span>"
         "    </div>"
         "    <div id=\"scInfo\" class=\"hint\"></div>"
         "  </div>"
         "  <div class=\"card\">"
-        "    <h2>Firmware</h2>"
-        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\">&#9989;</span>Running</div><span class=\"value mono\"><span id=\"fwPartition\">?</span> &middot; <span id=\"fwVersion\">?</span></span></div>"
-        "    <div class=\"row\"><div class=\"label\"><span class=\"ic\">&#8635;</span>Other slot</div><span class=\"value mono\"><span id=\"fwOtherPartition\">?</span> &middot; <span id=\"fwOtherVersion\">?</span></span></div>"
+        "    <h2>Device &amp; Label</h2>"
+        "    <div class=\"row\">"
+        "      <div class=\"label\">Label</div>"
+        "      <input type=\"text\" id=\"devNameInput\" maxlength=\"32\" placeholder=\"e.g. Single Garage Door\" onkeydown=\"if(event.key==='Enter')saveDeviceName()\">"
+        "    </div>"
+        "    <div class=\"hint\">Shown in this dashboard, browser tab, downloaded log filenames, and mDNS service name. HomeKit accessory names remain managed in Apple Home.</div>"
+        "    <div class=\"btnrow\" style=\"margin-top:10px;\">"
+        "      <button class=\"primary\" onclick=\"saveDeviceName()\">Save label</button>"
+        "      <button onclick=\"clearDeviceName()\">Reset default</button>"
+        "      <span id=\"devNameStatus\" class=\"hint\" style=\"margin:0;\"></span>"
+        "    </div>"
         "    <div class=\"divider\"></div>"
-        "    <div id=\"fwUploadRow\" class=\"btnrow\">"
-
-        "      <input type=\"file\" id=\"fwFile\" accept=\".bin\">"
-        "      <button class=\"primary\" onclick=\"uploadFirmware()\">Upload</button>"
+        "    <div style=\"display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;\">"
+        "      <span style=\"font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);\">Other Doors on LAN</span>"
+        "      <span id=\"peerScanStatus\" class=\"hint\" style=\"margin:0;\"></span>"
         "    </div>"
-        "    <div id=\"fwProgressWrap\" class=\"progress\"><div id=\"fwProgressBar\"></div></div>"
-        "    <div id=\"fwConfirmRow\" class=\"btnrow\" style=\"display:none;\">"
-        "      <button class=\"primary\" onclick=\"confirmFirmware()\">Confirm &amp; Reboot</button>"
-        "      <button onclick=\"cancelFirmware()\">Cancel</button>"
+        "    <div id=\"peerList\" class=\"peerlist\"></div>"
+        "    <div class=\"divider\"></div>"
+        "    <div class=\"btnrow\">"
+        "      <button onclick=\"changePassword()\">Change admin password</button>"
         "    </div>"
-        "    <div id=\"fwStatus\" class=\"hint\"></div>"
+        "  </div>"
+        "  <div class=\"card\">"
+        "    <h2>Firmware</h2>"
+        "    <div class=\"row\"><div class=\"label\">Running</div><span class=\"value mono\"><span id=\"fwPartition\">?</span> &middot; <span id=\"fwVersion\">?</span></span></div>"
+        "    <div class=\"row\"><div class=\"label\">Other slot</div><span class=\"value mono\"><span id=\"fwOtherPartition\">?</span> &middot; <span id=\"fwOtherVersion\">?</span></span></div>"
+        "    <div class=\"divider\"></div>"
+        "    <div id=\"fwDropZone\" class=\"dropzone\">"
+        "      <div id=\"fwUploadRow\" class=\"btnrow\">"
+        "        <input type=\"file\" id=\"fwFile\" accept=\".bin\" style=\"flex:1;min-width:140px;\">"
+        "        <button class=\"primary\" onclick=\"uploadFirmware()\">Upload</button>"
+        "      </div>"
+        "      <div id=\"fwProgressWrap\" class=\"progress\"><div id=\"fwProgressBar\"></div></div>"
+        "      <div id=\"fwConfirmRow\" class=\"btnrow\" style=\"display:none;margin-top:8px;\">"
+        "        <button class=\"primary\" onclick=\"confirmFirmware()\">Confirm &amp; Reboot</button>"
+        "        <button onclick=\"cancelFirmware()\">Cancel</button>"
+        "      </div>"
+        "      <div id=\"fwStatus\" class=\"hint\" style=\"margin-top:6px;\">Choose or drag a .bin image to stage an OTA update.</div>"
+        "    </div>"
         "    <div class=\"divider\"></div>"
         "    <button id=\"fwRollbackButton\" class=\"ghost-danger\" onclick=\"rollbackFirmware()\">Roll back to other slot</button>"
         "    <div id=\"fwRollbackStatus\" class=\"hint\"></div>"
         "  </div>"
         "  <div class=\"card full\">"
         "    <div class=\"logbar\">"
-        "      <h2 style=\"margin:0;\">Log <span id=\"loginfo\" class=\"hint\" style=\"margin:0;\"></span></h2>"
+        "      <h2 style=\"margin:0;\">Recent Activity</h2>"
+        "      <div class=\"btnrow\">"
+        "        <button onclick=\"loadActivity()\">Load recent events</button>"
+        "      </div>"
+        "    </div>"
+        "    <pre id=\"activity\" class=\"log\" style=\"max-height:200px;\">Authenticate to view recent events.</pre>"
+        "  </div>"
+        "  <div class=\"card full\">"
+        "    <div class=\"logbar\">"
+        "      <h2 style=\"margin:0;\">Log <span id=\"loginfo\" class=\"hint\" style=\"margin:0;text-transform:none;letter-spacing:0;\"></span></h2>"
         "      <div class=\"btnrow\">"
         "        <button onclick=\"refresh(true)\">Refresh now</button>"
-        "        <button onclick=\"downloadLogs()\">Download full log</button>"
+        "        <button onclick=\"copyLogs()\" id=\"btnCopyLog\">Copy</button>"
+        "        <button onclick=\"downloadLogs()\">Download</button>"
         "        <button class=\"ghost-danger\" onclick=\"restartDevice()\">Restart device</button>"
         "        <label class=\"chk\"><input type=\"checkbox\" id=\"auto\" checked> auto-refresh</label>"
         "      </div>"
+        "    </div>"
+        "    <div class=\"logtools\">"
+        "      <input type=\"search\" id=\"logSearch\" placeholder=\"Filter log lines (e.g. HOMEKIT, Light, gdolib)...\" oninput=\"renderLogView()\">"
+        "      <select id=\"logLevel\" onchange=\"renderLogView()\">"
+        "        <option value=\"all\">All levels</option>"
+        "        <option value=\"info\">Info+</option>"
+        "        <option value=\"warn\">Warn+</option>"
+        "        <option value=\"err\">Errors only</option>"
+        "      </select>"
         "    </div>"
         "    <pre id=\"log\" class=\"log\">Loading...</pre>"
         "  </div>"
         "</div>"
         "<script>"
+        "const SESSION_KEY = 'gdo_admin_token';"
+        "const BOOKMARK_KEY = 'gdo_peer_bookmarks';"
         "let adminToken = '';"
+        "try{ if(typeof sessionStorage !== 'undefined') adminToken = sessionStorage.getItem(SESSION_KEY) || ''; }catch(e){}"
+        "function setAdminToken(tok){"
+        "  adminToken = tok || '';"
+        "  try{ if(typeof sessionStorage !== 'undefined'){ if(adminToken) sessionStorage.setItem(SESSION_KEY, adminToken); else sessionStorage.removeItem(SESSION_KEY); } }catch(e){}"
+        "  updateAuthChip();"
+        "}"
+        "function updateAuthChip(){"
+        "  const el = document.getElementById('authChip');"
+        "  if(!el) return;"
+        "  if(adminToken){ el.textContent = 'Unlocked'; el.className = 'chip unlocked'; }"
+        "  else { el.textContent = 'Locked'; el.className = 'chip'; }"
+        "}"
+        "async function toggleAuthSession(){"
+        "  if(adminToken){"
+        "    setAdminToken('');"
+        "    rawLogText = '';"
+        "    document.getElementById('log').textContent = 'Locked. Click Locked above or Refresh now to enter your admin password and view logs.';"
+        "    document.getElementById('loginfo').textContent = '';"
+        "    return;"
+        "  }"
+        "  const tok = await askPassword('Enter the admin password:');"
+        "  if(tok){ setAdminToken(tok); refresh(false); }"
+        "}"
         "let pwPromptResolve = null;"
         "function askPassword(label){"
         "  return new Promise(resolve=>{"
@@ -1040,13 +1673,33 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "function pwPromptSubmit(){ pwPromptFinish(document.getElementById('pwPromptInput').value || ''); }"
         "function pwPromptCancel(){ pwPromptFinish(null); }"
         "document.addEventListener('DOMContentLoaded', ()=>{"
-        "  document.getElementById('pwPromptInput').addEventListener('keydown', e=>{"
-        "    if(e.key==='Enter') pwPromptSubmit();"
-        "    if(e.key==='Escape') pwPromptCancel();"
-        "  });"
+        "  updateAuthChip();"
+        "  const inp = document.getElementById('pwPromptInput');"
+        "  if(inp && typeof inp.addEventListener === 'function'){"
+        "    inp.addEventListener('keydown', e=>{"
+        "      if(e.key==='Enter') pwPromptSubmit();"
+        "      if(e.key==='Escape') pwPromptCancel();"
+        "    });"
+        "  }"
+        "  const dz = document.getElementById('fwDropZone');"
+        "  if(dz && typeof dz.addEventListener === 'function'){"
+        "    dz.addEventListener('dragover', e=>{ e.preventDefault(); dz.className = 'dropzone drag'; });"
+        "    dz.addEventListener('dragleave', ()=>{ dz.className = 'dropzone'; });"
+        "    dz.addEventListener('drop', e=>{"
+        "      e.preventDefault(); dz.className = 'dropzone';"
+        "      if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length){"
+        "        document.getElementById('fwFile').files = e.dataTransfer.files;"
+        "        document.getElementById('fwStatus').textContent = 'Selected ' + e.dataTransfer.files[0].name + ' - click Upload.';"
+        "      }"
+        "    });"
+        "  }"
+        "  scanPeers(false);"
         "});"
         "async function authHeaders(){"
-        "  if(!adminToken) adminToken = await askPassword('Enter the admin password:') || '';"
+        "  if(!adminToken){"
+        "    const tok = await askPassword('Enter the admin password:') || '';"
+        "    if(tok) setAdminToken(tok);"
+        "  }"
         "  return {'X-GDO-Token':adminToken};"
         "}"
         "async function setupAdminPassword(){"
@@ -1058,59 +1711,22 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "  try{"
         "    const r = await fetch('/admin/set-password', {method:'POST', body:pw1});"
         "    if(!r.ok) throw new Error(await r.text());"
-        "    adminToken = pw1;"
+        "    setAdminToken(pw1);"
         "    alert('Admin password set. Keep it safe - there is no way to recover or reset it short of erasing the device.');"
         "    refresh();"
         "  }catch(e){ alert('Failed to set password: ' + e.message); }"
         "}"
-        "function pill(el, text, cls){ el.textContent = text; el.className = 'pill ' + cls; }"
-        "function doorCls(s){ if(s==='Closed') return 'good'; if(s==='Open') return 'neutral'; if(s==='Opening'||s==='Closing') return 'warn'; if(s==='Stopped') return 'bad'; return 'off'; }"
-        "function lightCls(s){ return s==='On' ? 'neutral' : 'off'; }"
-        "function lockCls(s){ if(s==='Locked') return 'good'; if(s==='Unlocked') return 'neutral'; return 'off'; }"
-        "function motionCls(s){ return s==='Detected' ? 'neutral' : 'off'; }"
-        "function obstructionCls(s){ if(s==='Clear') return 'good'; if(s==='Obstructed') return 'bad'; return 'off'; }"
-        "function batteryCls(s){ if(s==='Full') return 'good'; if(s==='Charging') return 'neutral'; return 'off'; }"
-        "function fmtUptime(s){"
-        "  s = Math.max(0, Math.floor(s));"
-        "  const d = Math.floor(s/86400), h = Math.floor((s%86400)/3600), m = Math.floor((s%3600)/60);"
-        "  if (d > 0) return 'up ' + d + 'd ' + h + 'h';"
-        "  if (h > 0) return 'up ' + h + 'h ' + m + 'm';"
-        "  return 'up ' + m + 'm';"
-        "}"
-        "async function restartDevice(){"
-        "  if(!confirm('Restart the device now? HomeKit and the door link will be briefly unavailable.')) return;"
-        "  try{"
-        "    const r = await fetch('/restart', {method:'POST',headers:await authHeaders()});"
-        "    if(!r.ok){ if(r.status===401) adminToken=''; throw new Error(await r.text()); }"
-        "    document.getElementById('log').textContent = 'Restarting... page will reload automatically in a few seconds.';"
-        "    document.getElementById('auto').checked = false;"
-        "    setTimeout(()=>{ location.reload(); }, 8000);"
-        "  }catch(e){"
-        "    document.getElementById('log').textContent = 'Restart failed: ' + e.message + '';"
-        "  }"
-        "}"
-        "async function downloadLogs(){"
-        "  try{"
-        "    const headers = await authHeaders(); if(!adminToken) return;"
-        "    const r = await fetch('/logs/download', {headers});"
-        "    if(!r.ok){ if(r.status===401) adminToken=''; throw new Error(await r.text()); }"
-        "    const url = URL.createObjectURL(await r.blob());"
-        "    const a = document.createElement('a'); a.href=url; a.download='gdo-log.txt';"
-        "    document.body.appendChild(a); a.click(); a.remove();"
-        "    setTimeout(()=>URL.revokeObjectURL(url), 1000);"
-        "  }catch(e){ document.getElementById('log').textContent = 'Log download failed: ' + e.message; }"
-        "}"
         "async function changePassword(){"
         "  const oldPassword=await askPassword('Enter the current admin password:');"
         "  if(!oldPassword) return;"
-        "  const password=await askPassword('New admin password (8\u201364 printable ASCII characters):');"
+        "  const password=await askPassword('New admin password (8-64 printable ASCII characters):');"
         "  if(password===null) return;"
-        "  if(password.length<8 || password.length>64 || !/^[\\x20-\\x7e]+$/.test(password) || password!==password.trim()){alert('Use 8\u201364 printable ASCII characters, without leading or trailing spaces.');return;}"
+        "  if(password.length<8 || password.length>64 || !/^[\\x20-\\x7e]+$/.test(password) || password!==password.trim()){alert('Use 8-64 printable ASCII characters, without leading or trailing spaces.');return;}"
         "  if(password!==await askPassword('Confirm the new password:')){alert('Passwords did not match.');return;}"
         "  try{"
         "    const r=await fetch('/admin/change-password',{method:'POST',headers:{'X-GDO-Token':oldPassword},body:password});"
         "    if(!r.ok) throw new Error(await r.text());"
-        "    adminToken=password;"
+        "    setAdminToken(password);"
         "    alert('Admin password changed. Other browser sessions must enter the new password.');"
         "  }catch(e){alert('Password change failed: '+e.message);}"
         "}"
@@ -1128,32 +1744,437 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "}"
         "async function loadActivity(){"
         "  try{"
-        "    const r=await fetch('/activity',{headers:await authHeaders()});"
-        "    if(!r.ok){if(r.status===401) adminToken='';throw new Error(await r.text());}"
+        "    const headers=await authHeaders(); if(!adminToken) return;"
+        "    const r=await fetch('/activity',{headers});"
+        "    if(!r.ok){if(r.status===401) setAdminToken('');throw new Error(await r.text());}"
         "    const entries=await r.json();"
-        "    document.getElementById('activity').textContent=entries.map(e=>(e.unix_time>0?new Date(e.unix_time*1000).toLocaleString():'Uptime '+Math.floor(e.uptime_ms/1000)+'s')+' \u00b7 '+e.source+': '+e.message).join('\\n') || 'No recent activity.';"
+        "    document.getElementById('activity').textContent=entries.map(e=>(e.unix_time>0?new Date(e.unix_time*1000).toLocaleString():'Uptime '+Math.floor(e.uptime_ms/1000)+'s')+' · '+e.source+': '+e.message).join('\\n') || 'No recent activity.';"
         "  }catch(e){document.getElementById('activity').textContent='Activity unavailable: '+e.message;}"
+        "}"
+        "function pill(el, text, cls){ el.textContent = text; el.className = 'pill ' + cls; }"
+        "function doorCls(s){ if(s==='Closed') return 'good'; if(s==='Open') return 'neutral'; if(s==='Opening'||s==='Closing') return 'warn'; if(s==='Stopped') return 'bad'; return 'off'; }"
+        "function lightCls(s){ return s==='On' ? 'warn' : 'off'; }"
+        "function lockCls(s){ if(s==='Locked') return 'good'; if(s==='Unlocked') return 'neutral'; return 'off'; }"
+        "function motionCls(s){ return s==='Detected' ? 'neutral' : 'off'; }"
+        "function obstructionCls(s){ if(s==='Clear') return 'good'; if(s==='Obstructed') return 'bad'; return 'off'; }"
+        "function batteryCls(s){ if(s==='Full') return 'good'; if(s==='Charging') return 'neutral'; return 'off'; }"
+        "function fmtUptime(s){"
+        "  s = Math.max(0, Math.floor(s));"
+        "  const d = Math.floor(s/86400), h = Math.floor((s%86400)/3600), m = Math.floor((s%3600)/60);"
+        "  if (d > 0) return 'up ' + d + 'd ' + h + 'h';"
+        "  if (h > 0) return 'up ' + h + 'h ' + m + 'm';"
+        "  return 'up ' + m + 'm';"
+        "}"
+        "function safeLogFilename(name){"
+        "  const base = (name || 'gdo').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');"
+        "  return (base || 'gdo') + '-log.txt';"
+        "}"
+        "function logLineLevel(line){"
+        "  if(/^E \\(/.test(line)) return 'err';"
+        "  if(/^W \\(/.test(line)) return 'warn';"
+        "  if(/^I \\(/.test(line)) return 'info';"
+        "  if(/^[DV] \\(/.test(line)) return 'dbg';"
+        "  return 'other';"
+        "}"
+        "function filterLogLines(raw, query, level){"
+        "  const q = (query || '').trim().toLowerCase();"
+        "  const lines = (raw || '').split('\\n');"
+        "  const out = [];"
+        "  for(let i = 0; i < lines.length; i++){"
+        "    const l = lines[i];"
+        "    const lv = logLineLevel(l);"
+        "    if(level === 'err' && lv !== 'err') continue;"
+        "    if(level === 'warn' && lv !== 'err' && lv !== 'warn') continue;"
+        "    if(level === 'info' && lv === 'dbg') continue;"
+        "    if(q && l.toLowerCase().indexOf(q) === -1) continue;"
+        "    out.push(l);"
+        "  }"
+        "  return out;"
+        "}"
+        "let rawLogText = '';"
+        "function renderLogView(){"
+        "  const pre = document.getElementById('log');"
+        "  const q = document.getElementById('logSearch').value || '';"
+        "  const lv = document.getElementById('logLevel').value || 'all';"
+        "  const lines = filterLogLines(rawLogText, q, lv);"
+        "  const wasAtBottom = (pre.scrollTop + pre.clientHeight) >= (pre.scrollHeight - 24);"
+        "  if(typeof document.createDocumentFragment === 'function' && typeof pre.replaceChildren === 'function'){"
+        "    const frag = document.createDocumentFragment();"
+        "    for(let i = 0; i < lines.length; i++){"
+        "      const sp = document.createElement('span');"
+        "      const cl = logLineLevel(lines[i]);"
+        "      if(cl !== 'other') sp.className = 'l-' + cl;"
+        "      sp.textContent = lines[i] + (i + 1 < lines.length ? '\\n' : '');"
+        "      frag.appendChild(sp);"
+        "    }"
+        "    pre.replaceChildren(frag);"
+        "  } else {"
+        "    pre.textContent = lines.join('\\n');"
+        "  }"
+        "  const info = document.getElementById('loginfo');"
+        "  if(q || lv !== 'all') info.textContent = '(' + lines.length + ' matching lines · ' + rawLogText.length + ' B)';"
+        "  else info.textContent = '(' + rawLogText.length + ' bytes)';"
+        "  if(wasAtBottom) pre.scrollTop = pre.scrollHeight;"
+        "}"
+        "async function copyLogs(){"
+        "  const btn = document.getElementById('btnCopyLog');"
+        "  const q = document.getElementById('logSearch').value || '';"
+        "  const lv = document.getElementById('logLevel').value || 'all';"
+        "  const text = rawLogText ? filterLogLines(rawLogText, q, lv).join('\\n') : (document.getElementById('log').textContent || '');"
+        "  try{"
+        "    if(typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText){"
+        "      await navigator.clipboard.writeText(text);"
+        "    } else {"
+        "      const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();"
+        "    }"
+        "    btn.textContent = 'Copied!'; setTimeout(()=>{ btn.textContent = 'Copy'; }, 1800);"
+        "  }catch(e){ btn.textContent = 'Copy failed'; setTimeout(()=>{ btn.textContent = 'Copy'; }, 1800); }"
+        "}"
+        "let lastStatus = null;"
+        "let devNameLoaded = false;"
+        "let reconnecting = false;"
+        "let reconnectStartMs = 0;"
+        "let preRebootUptime = null;"
+        "function startReconnectWatch(msg){"
+        "  reconnecting = true;"
+        "  reconnectStartMs = Date.now();"
+        "  preRebootUptime = (lastStatus && typeof lastStatus.uptime_s === 'number') ? lastStatus.uptime_s : null;"
+        "  document.getElementById('auto').checked = false;"
+        "  document.getElementById('reconnectBanner').style.display = 'block';"
+        "  document.getElementById('reconnectMsg').textContent = msg || 'Rebooting... waiting for device to come back online.';"
+        "  pill(document.getElementById('connPill'), 'Rebooting', 'warn');"
+        "  setTimeout(pollReconnect, 2500);"
+        "}"
+        "async function pollReconnect(){"
+        "  if(!reconnecting) return;"
+        "  const elapsed = Math.round((Date.now() - reconnectStartMs) / 1000);"
+        "  document.getElementById('reconnectMsg').textContent = 'Waiting for device to come back online... (' + elapsed + 's)';"
+        "  try{"
+        "    const r = await fetch('/status');"
+        "    if(r.ok){"
+        "      const s = await r.json();"
+        "      const booted = (preRebootUptime === null) || (typeof s.uptime_s === 'number' && s.uptime_s < preRebootUptime) || elapsed >= 6;"
+        "      if(booted){"
+        "        reconnecting = false;"
+        "        document.getElementById('reconnectBanner').style.display = 'none';"
+        "        document.getElementById('auto').checked = true;"
+        "        document.getElementById('fwUploadRow').style.display = 'flex';"
+        "        document.getElementById('fwProgressWrap').style.display = 'none';"
+        "        document.getElementById('fwConfirmRow').style.display = 'none';"
+        "        document.getElementById('fwStatus').textContent = 'Device reconnected.';"
+        "        acLoaded = false; scLoaded = false; devNameLoaded = false;"
+        "        refresh(false);"
+        "        scanPeers(false);"
+        "        return;"
+        "      }"
+        "    }"
+        "  }catch(e){}"
+        "  if(elapsed < 90) setTimeout(pollReconnect, 1500);"
+        "  else { reconnecting = false; document.getElementById('reconnectMsg').textContent = 'Device has not responded after 90s - reload when ready.'; }"
+        "}"
+        "async function restartDevice(){"
+        "  if(!confirm('Restart the device now? HomeKit and the door link will be briefly unavailable.')) return;"
+        "  try{"
+        "    const headers = await authHeaders(); if(!adminToken) return;"
+        "    const r = await fetch('/restart', {method:'POST',headers});"
+        "    if(!r.ok){ if(r.status===401) setAdminToken(''); throw new Error(await r.text()); }"
+        "    document.getElementById('log').textContent = 'Restarting... waiting for device to reconnect.';"
+        "    startReconnectWatch('Restarting... waiting for device to come back online.');"
+        "  }catch(e){"
+        "    document.getElementById('log').textContent = 'Restart failed: ' + e.message;"
+        "  }"
+        "}"
+        "async function downloadLogs(){"
+        "  try{"
+        "    const headers = await authHeaders(); if(!adminToken) return;"
+        "    const r = await fetch('/logs/download', {headers});"
+        "    if(!r.ok){ if(r.status===401) setAdminToken(''); throw new Error(await r.text()); }"
+        "    const url = URL.createObjectURL(await r.blob());"
+        "    const a = document.createElement('a'); a.href=url; a.download=safeLogFilename(lastStatus && lastStatus.device_name);"
+        "    document.body.appendChild(a); a.click(); a.remove();"
+        "    setTimeout(()=>URL.revokeObjectURL(url), 1000);"
+        "  }catch(e){ document.getElementById('log').textContent = 'Log download failed: ' + e.message; }"
+        "}"
+        "function focusDeviceName(){"
+        "  const inp = document.getElementById('devNameInput');"
+        "  if(inp){ if(typeof inp.scrollIntoView === 'function') inp.scrollIntoView({behavior:'smooth',block:'center'}); inp.focus(); if(typeof inp.select === 'function') inp.select(); }"
+        "}"
+        "async function saveDeviceName(valOverride){"
+        "  const inp = document.getElementById('devNameInput');"
+        "  const st = document.getElementById('devNameStatus');"
+        "  const name = (valOverride !== undefined) ? valOverride : (inp.value || '').trim();"
+        "  if(name.length > 32){ st.textContent = 'Max 32 characters.'; return; }"
+        "  if(name && !/^[\\x20-\\x7e]+$/.test(name)){ st.textContent = 'Printable ASCII characters only.'; return; }"
+        "  const headers = await authHeaders(); if(!adminToken) return;"
+        "  st.textContent = 'Saving...';"
+        "  try{"
+        "    const r = await fetch('/settings/device-name', {"
+        "      method:'POST',"
+        "      headers:{...headers, 'Content-Type':'application/x-www-form-urlencoded'},"
+        "      body:'name=' + encodeURIComponent(name)"
+        "    });"
+        "    if(!r.ok){ if(r.status===401) setAdminToken(''); throw new Error(await r.text()); }"
+        "    devNameLoaded = false;"
+        "    st.textContent = name ? 'Label saved.' : 'Reset to default.';"
+        "    refresh(false);"
+        "    setTimeout(()=>{ st.textContent = ''; }, 3000);"
+        "  }catch(e){ st.textContent = 'Save failed: ' + e.message; }"
+        "}"
+        "function clearDeviceName(){ document.getElementById('devNameInput').value = ''; saveDeviceName(''); }"
+        "function flashMsg(id, text, ms){"
+        "  const el = document.getElementById(id); el.textContent = text;"
+        "  if(ms) setTimeout(()=>{ if(el.textContent === text) el.textContent = ''; }, ms);"
+        "}"
+        "async function controlDoor(){"
+        "  if(!lastStatus || !lastStatus.gdo_synced) return;"
+        "  const isClosed = (lastStatus.door === 'Closed');"
+        "  const action = isClosed ? 'open' : 'close';"
+        "  const label = (lastStatus.device_name || 'Garage Door');"
+        "  if(!confirm((isClosed ? 'Open ' : 'Close ') + label + ' now?')) return;"
+        "  const headers = await authHeaders(); if(!adminToken) return;"
+        "  const btn = document.getElementById('btnDoor'); btn.disabled = true;"
+        "  flashMsg('msgDoor', isClosed ? 'Opening...' : 'Starting 5s warning...', 0);"
+        "  try{"
+        "    const r = await fetch('/control/door', {"
+        "      method:'POST',"
+        "      headers:{...headers, 'Content-Type':'application/x-www-form-urlencoded'},"
+        "      body:'action=' + action"
+        "    });"
+        "    if(!r.ok){ if(r.status===401) setAdminToken(''); throw new Error(await r.text()); }"
+        "    flashMsg('msgDoor', isClosed ? 'Open command sent' : 'Closing (5s warning)', 4000);"
+        "    setTimeout(()=>refresh(false), 700);"
+        "  }catch(e){ flashMsg('msgDoor', e.message, 4500); btn.disabled = false; }"
+        "}"
+        "async function controlLight(){"
+        "  if(!lastStatus || !lastStatus.gdo_synced) return;"
+        "  const next = (lastStatus.light === 'On') ? 'off' : 'on';"
+        "  const headers = await authHeaders(); if(!adminToken) return;"
+        "  const btn = document.getElementById('btnLight'); btn.disabled = true;"
+        "  flashMsg('msgLight', 'Sending...', 0);"
+        "  try{"
+        "    const r = await fetch('/control/light', {"
+        "      method:'POST',"
+        "      headers:{...headers, 'Content-Type':'application/x-www-form-urlencoded'},"
+        "      body:'state=' + next"
+        "    });"
+        "    if(!r.ok){ if(r.status===401) setAdminToken(''); throw new Error(await r.text()); }"
+        "    flashMsg('msgLight', next === 'on' ? 'Turning on...' : 'Turning off...', 3000);"
+        "    setTimeout(()=>refresh(false), 800);"
+        "  }catch(e){ flashMsg('msgLight', e.message, 4500); btn.disabled = false; }"
+        "}"
+        "async function controlLock(){"
+        "  if(!lastStatus || !lastStatus.gdo_synced) return;"
+        "  const next = (lastStatus.lock === 'Locked') ? 'unlock' : 'lock';"
+        "  const headers = await authHeaders(); if(!adminToken) return;"
+        "  const btn = document.getElementById('btnLock'); btn.disabled = true;"
+        "  flashMsg('msgLock', 'Sending...', 0);"
+        "  try{"
+        "    const r = await fetch('/control/lock', {"
+        "      method:'POST',"
+        "      headers:{...headers, 'Content-Type':'application/x-www-form-urlencoded'},"
+        "      body:'state=' + next"
+        "    });"
+        "    if(!r.ok){ if(r.status===401) setAdminToken(''); throw new Error(await r.text()); }"
+        "    flashMsg('msgLock', next === 'lock' ? 'Locking...' : 'Unlocking...', 3000);"
+        "    setTimeout(()=>refresh(false), 800);"
+        "  }catch(e){ flashMsg('msgLock', e.message, 4500); btn.disabled = false; }"
+        "}"
+        "let discoveredPeers = [];"
+        "function loadBookmarks(){"
+        "  try{ if(typeof localStorage !== 'undefined'){ const a = JSON.parse(localStorage.getItem(BOOKMARK_KEY) || '[]'); return Array.isArray(a) ? a : []; } }catch(e){}"
+        "  return [];"
+        "}"
+        "function saveBookmarks(list){"
+        "  try{ if(typeof localStorage !== 'undefined') localStorage.setItem(BOOKMARK_KEY, JSON.stringify(list)); }catch(e){}"
+        "}"
+        "function sanitizePeerUrl(raw){"
+        "  if(!raw) return '';"
+        "  let u = raw.trim();"
+        "  if(!/^https?:\\/\\//i.test(u)) u = 'http://' + u;"
+        "  try{ const parsed = new URL(u); if(parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''; return parsed.origin + '/'; }catch(e){ return ''; }"
+        "}"
+        "function addBookmarkPeer(){"
+        "  const name = prompt('Door label (e.g. Double Garage Door):');"
+        "  if(!name || !name.trim()) return;"
+        "  const rawUrl = prompt('Dashboard URL or IP (e.g. 192.168.20.168:8080 or gdo-blaq-e21ffc.local:8080):');"
+        "  const url = sanitizePeerUrl(rawUrl);"
+        "  if(!url){ alert('Invalid URL.'); return; }"
+        "  const list = loadBookmarks().filter(x => x.url !== url);"
+        "  list.push({name: name.trim().slice(0, 32), url});"
+        "  saveBookmarks(list);"
+        "  renderPeers();"
+        "}"
+        "function removeBookmarkPeer(url){"
+        "  saveBookmarks(loadBookmarks().filter(x => x.url !== url));"
+        "  renderPeers();"
+        "}"
+        "function renderPeers(){"
+        "  const pillsEl = document.getElementById('peerPills');"
+        "  const listEl = document.getElementById('peerList');"
+        "  if(!pillsEl || !listEl || typeof pillsEl.replaceChildren !== 'function') return;"
+        "  const selfName = (lastStatus && lastStatus.device_name) || 'This Door';"
+        "  const selfPill = document.createElement('span');"
+        "  selfPill.className = 'peer active';"
+        "  const dot = document.createElement('span'); dot.className = 'dot';"
+        "  selfPill.appendChild(dot);"
+        "  selfPill.appendChild(document.createTextNode(selfName));"
+        "  const pillNodes = [selfPill];"
+        "  const listNodes = [];"
+        "  const seen = new Set();"
+        "  const selfHost = (lastStatus && lastStatus.hostname) ? lastStatus.hostname.toLowerCase() : '';"
+        "  const selfIp = (lastStatus && lastStatus.ip_address) ? lastStatus.ip_address : '';"
+        "  function addPeer(name, url, meta, removable){"
+        "    if(!url || seen.has(url)) return;"
+        "    seen.add(url);"
+        "    const a = document.createElement('a'); a.className = 'peer'; a.href = url; a.textContent = name + ' \\u2197';"
+        "    pillNodes.push(a);"
+        "    const row = document.createElement('div'); row.className = 'peeritem';"
+        "    const left = document.createElement('div');"
+        "    const link = document.createElement('a'); link.href = url; link.textContent = name;"
+        "    const sub = document.createElement('div'); sub.className = 'meta mono'; sub.textContent = meta;"
+        "    left.appendChild(link); left.appendChild(sub); row.appendChild(left);"
+        "    if(removable){"
+        "      const del = document.createElement('button'); del.className = 'peeract'; del.textContent = 'Remove';"
+        "      del.onclick = ()=>removeBookmarkPeer(url);"
+        "      row.appendChild(del);"
+        "    }"
+        "    listNodes.push(row);"
+        "  }"
+        "  for(let i = 0; i < discoveredPeers.length; i++){"
+        "    const p = discoveredPeers[i];"
+        "    if(selfHost && p.hostname && p.hostname.toLowerCase() === selfHost) continue;"
+        "    if(selfIp && p.ip && p.ip === selfIp) continue;"
+        "    const target = p.ip ? ('http://' + p.ip + ':' + (p.port || 8080) + '/') : (p.hostname ? ('http://' + p.hostname + ':' + (p.port || 8080) + '/') : '');"
+        "    const url = sanitizePeerUrl(target);"
+        "    const meta = (p.hostname || '') + (p.ip ? (' · ' + p.ip) : '');"
+        "    addPeer(p.name || p.hostname || 'blaQ', url, meta, false);"
+        "  }"
+        "  const bms = loadBookmarks();"
+        "  for(let i = 0; i < bms.length; i++){"
+        "    addPeer(bms[i].name, sanitizePeerUrl(bms[i].url), bms[i].url, true);"
+        "  }"
+        "  pillsEl.replaceChildren(...pillNodes);"
+        "  if(listNodes.length === 0){"
+        "    const empty = document.createElement('div'); empty.className = 'hint'; empty.style.margin = '0';"
+        "    empty.textContent = 'No other blaQ devices found yet. Click Scan LAN or + Bookmark to add one.';"
+        "    listEl.replaceChildren(empty);"
+        "  } else {"
+        "    listEl.replaceChildren(...listNodes);"
+        "  }"
+        "}"
+        "async function scanPeers(manual){"
+        "  const st = document.getElementById('peerScanStatus');"
+        "  const btn = document.getElementById('btnScanPeers');"
+        "  if(st) st.textContent = 'Scanning...';"
+        "  if(btn) btn.disabled = true;"
+        "  try{"
+        "    const r = await fetch('/peers');"
+        "    if(r.ok){"
+        "      const d = await r.json();"
+        "      discoveredPeers = Array.isArray(d.peers) ? d.peers : [];"
+        "      renderPeers();"
+        "      if(st) st.textContent = discoveredPeers.length ? (discoveredPeers.length + ' found') : (manual ? 'None found' : '');"
+        "    }"
+        "  }catch(e){ if(st && manual) st.textContent = 'Scan failed'; }"
+        "  if(btn) btn.disabled = false;"
+        "}"
+        "function updateSignalBars(connected, pct){"
+        "  const el = document.getElementById('sigBars');"
+        "  if(!el || !el.children) return;"
+        "  const bars = !connected ? 0 : (pct >= 80 ? 4 : pct >= 55 ? 3 : pct >= 30 ? 2 : 1);"
+        "  el.className = 'sig' + (bars <= 1 ? ' low' : bars === 2 ? ' mid' : '');"
+        "  for(let i = 0; i < el.children.length; i++) el.children[i].className = i < bars ? 'on' : '';"
+        "}"
+        "function syncTzDropdown(tzVal){"
+        "  const sel = document.getElementById('scTzPreset');"
+        "  const customRow = document.getElementById('scTzCustomRow');"
+        "  const inp = document.getElementById('scTz');"
+        "  inp.value = tzVal || 'UTC0';"
+        "  if(!sel || !sel.options) return;"
+        "  let matched = false;"
+        "  for(let i = 0; i < sel.options.length; i++){"
+        "    if(sel.options[i].value === inp.value){ sel.value = inp.value; matched = true; break; }"
+        "  }"
+        "  if(!matched){ sel.value = '__custom__'; }"
+        "  if(customRow) customRow.style.display = matched ? 'none' : 'flex';"
+        "}"
+        "function onTzPresetChange(){"
+        "  const sel = document.getElementById('scTzPreset');"
+        "  const customRow = document.getElementById('scTzCustomRow');"
+        "  const inp = document.getElementById('scTz');"
+        "  if(sel.value === '__custom__'){"
+        "    if(customRow) customRow.style.display = 'flex';"
+        "    inp.focus();"
+        "  } else {"
+        "    inp.value = sel.value;"
+        "    if(customRow) customRow.style.display = 'none';"
+        "  }"
+        "}"
+        "function updateOverviewControls(s){"
+        "  const synced = !!s.gdo_synced;"
+        "  const door = s.door || '?';"
+        "  const light = s.light || '?';"
+        "  const lock = s.lock || '?';"
+        "  const tileDoor = document.getElementById('tileDoor');"
+        "  const tileLight = document.getElementById('tileLight');"
+        "  const tileLock = document.getElementById('tileLock');"
+        "  tileDoor.className = 'tile' + (door==='Closed' ? ' closed' : door==='Open' ? ' open' : (door==='Opening'||door==='Closing') ? ' moving' : '');"
+        "  tileLight.className = 'tile' + (light==='On' ? ' lit' : '');"
+        "  tileLock.className = 'tile' + (lock==='Locked' ? ' locked' : '');"
+        "  const slats = document.getElementById('svgDoorSlats');"
+        "  if(slats && slats.style) slats.style.opacity = (door === 'Open') ? '0.15' : '1';"
+        "  const shackle = document.getElementById('svgLockShackle');"
+        "  if(shackle && typeof shackle.setAttribute === 'function'){"
+        "    shackle.setAttribute('d', lock === 'Locked' ? 'M8 11V7a4 4 0 0 1 8 0v4' : 'M8 11V7a4 4 0 0 1 7.6-1.7');"
+        "  }"
+        "  const btnDoor = document.getElementById('btnDoor');"
+        "  const moving = (door === 'Opening' || door === 'Closing');"
+        "  btnDoor.disabled = !synced || moving || door === 'Unknown';"
+        "  btnDoor.textContent = door === 'Closed' ? 'Open Door' : (moving ? door + '...' : 'Close Door');"
+        "  btnDoor.className = 'actbtn' + (door === 'Open' || door === 'Stopped' ? ' primary' : '');"
+        "  const btnLight = document.getElementById('btnLight');"
+        "  btnLight.disabled = !synced || light === 'Unknown';"
+        "  btnLight.textContent = light === 'On' ? 'Turn Off' : 'Turn On';"
+        "  const btnLock = document.getElementById('btnLock');"
+        "  btnLock.disabled = !synced || lock === 'Unknown';"
+        "  btnLock.textContent = lock === 'Locked' ? 'Unlock Remotes' : 'Lock Remotes';"
         "}"
         "async function refresh(requestToken=false){"
         "  try{"
         "    const s = await (await fetch('/status')).json();"
+        "    lastStatus = s;"
         "    renderOtaReview(s);"
+        "    pill(document.getElementById('connPill'), 'Live', 'good live');"
+        "    const title = s.device_name || 'GDO blaQ';"
+        "    document.getElementById('hdrTitle').textContent = title;"
+        "    if(typeof document.title === 'string') document.title = title + ' - GDO blaQ';"
+        "    if(!devNameLoaded){ document.getElementById('devNameInput').value = s.custom_name || ''; devNameLoaded = true; }"
+        "    renderPeers();"
         "    document.getElementById('pwSetupBanner').style.display = s.password_set ? 'none' : 'block';"
         "    document.getElementById('pairingFaultBanner').style.display = s.pairing_fault ? 'block' : 'none';"
+        "    document.getElementById('syncBadge').textContent = s.gdo_synced ? 'Opener synced' : 'Waiting for opener sync...';"
         "    pill(document.getElementById('pillDoor'), s.door || '?', doorCls(s.door));"
         "    pill(document.getElementById('pillLight'), s.light || '?', lightCls(s.light));"
         "    pill(document.getElementById('pillLock'), s.lock || '?', lockCls(s.lock));"
+        "    updateOverviewControls(s);"
+        "    const isV1 = (s.protocol || '').indexOf('1.0') !== -1;"
         "    pill(document.getElementById('pillMotion'), s.motion || '?', motionCls(s.motion));"
         "    pill(document.getElementById('pillObstruction'), s.obstruction || '?', obstructionCls(s.obstruction));"
-        "    pill(document.getElementById('pillBattery'), s.battery || '?', batteryCls(s.battery));"
-        "    document.getElementById('valOpenings').textContent = (s.protocol || '').indexOf('Security+ 1.0') === 0 ? 'Not reported (Security+ 1.0)' : (typeof s.openings === 'number') ? s.openings.toLocaleString() : '?';"
+        "    pill(document.getElementById('pillBattery'), (isV1 && s.battery === 'Unknown') ? 'N/A (Sec+ 1.0)' : (s.battery || '?'), batteryCls(s.battery));"
+        "    document.getElementById('valOpenings').textContent = (isV1 && s.openings === 0) ? 'N/A (Sec+ 1.0)' : ((typeof s.openings === 'number') ? s.openings.toLocaleString() : '?');"
+        "    updateSignalBars(!!s.wifi_connected, s.wifi_rssi_pct || 0);"
         "    document.getElementById('valWifi').textContent = s.wifi_connected ? (s.wifi_rssi + ' dBm (' + s.wifi_rssi_pct + '%)') : 'disconnected';"
-        "    document.getElementById('valHeap').textContent = (typeof s.free_heap === 'number') ? s.free_heap.toLocaleString() + ' B' : '?';"
+        "    document.getElementById('valHeap').textContent = (typeof s.free_heap === 'number') ? (s.free_heap.toLocaleString() + ' B (min ' + (s.min_free_heap || 0).toLocaleString() + ')') : '?';"
         "    document.getElementById('valHap').textContent = (typeof s.hap_sessions === 'number') ? s.hap_sessions : '?';"
         "    document.getElementById('valReset').textContent = s.last_reset_reason || '?';"
-        "    document.getElementById('valRxErr').textContent = (typeof s.rx_error_count === 'number') ? s.rx_error_count : '?';"
+        "    const rxEl = document.getElementById('valRxErr');"
+        "    rxEl.textContent = (typeof s.rx_error_count === 'number') ? s.rx_error_count : '?';"
+        "    rxEl.className = 'value mono' + ((s.rx_error_count || 0) > 0 ? ' warn' : '');"
         "    document.getElementById('valIp').textContent = s.ip_address || '?';"
-        "    document.getElementById('hdrProtocol').textContent = (s.protocol || '?') + (s.gdo_synced ? '' : ' — not synced');"
+        "    document.getElementById('valDevId').textContent = s.device_id ? ('(' + s.device_id + ')') : '';"
+        "    const hostLink = document.getElementById('hdrHostLink');"
+        "    if(s.hostname){ hostLink.textContent = s.hostname + ':8080'; hostLink.href = 'http://' + s.hostname + ':8080/'; }"
+        "    document.getElementById('hdrProtocol').textContent = (s.protocol || '?') + (s.gdo_synced ? '' : ' - not synced');"
         "    if (typeof s.uptime_s === 'number') document.getElementById('hdrUptime').textContent = fmtUptime(s.uptime_s);"
         "    document.getElementById('hdrVersion').textContent = 'fw ' + (s.fw_version || '?') + ' · ' + (s.running_partition || '?');"
         "    if (!acLoaded) {"
@@ -1167,12 +2188,12 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "    if (!scLoaded) {"
         "      document.getElementById('scEnabled').checked = !!s.close_schedule_enabled;"
         "      document.getElementById('scTime').value = s.close_schedule_time || '23:00';"
-        "      document.getElementById('scTz').value = s.timezone || 'UTC0';"
+        "      syncTzDropdown(s.timezone || 'UTC0');"
         "      let bz = '';"
         "      try { bz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch(e) {}"
         "      const sug = suggestTimezone(s.timezone || 'UTC0', !!s.close_schedule_enabled, bz);"
         "      if (sug) {"
-        "        document.getElementById('scTz').value = sug;"
+        "        syncTzDropdown(sug);"
         "        document.getElementById('scStatus').textContent = 'Detected ' + bz + ' - Save to apply.';"
         "      }"
         "      scLoaded = true;"
@@ -1182,18 +2203,16 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "    document.getElementById('fwVersion').textContent = s.fw_version || '?';"
         "    document.getElementById('fwOtherPartition').textContent = s.other_partition || '?';"
         "    document.getElementById('fwOtherVersion').textContent = s.other_fw_version || '?';"
-        "  }catch(e){}"
+        "  }catch(e){"
+        "    if(!reconnecting) pill(document.getElementById('connPill'), 'Offline', 'bad');"
+        "  }"
         "  try{"
         "    if(requestToken) await authHeaders();"
-        "    if(!adminToken){ document.getElementById('log').textContent='Select Refresh now to enter your diagnostics access token and view logs.'; return; }"
+        "    if(!adminToken){ document.getElementById('log').textContent='Click Locked above or Refresh now to enter your admin password and view logs.'; return; }"
         "    const r = await fetch('/logs', {headers:{'X-GDO-Token':adminToken}});"
-        "    if(!r.ok){ if(r.status===401) adminToken=''; throw new Error(await r.text()); }"
-        "    const txt = await r.text();"
-        "    const pre = document.getElementById('log');"
-        "    const wasAtBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;"
-        "    pre.textContent = txt;"
-        "    document.getElementById('loginfo').textContent = '(' + txt.length + ' bytes shown)';"
-        "    if (wasAtBottom) pre.scrollTop = pre.scrollHeight;"
+        "    if(!r.ok){ if(r.status===401) setAdminToken(''); throw new Error(await r.text()); }"
+        "    rawLogText = await r.text();"
+        "    renderLogView();"
         "  }catch(e){ document.getElementById('log').textContent='Log fetch failed: ' + e.message; }"
         "}"
         "let acLoaded = false;"
@@ -1228,14 +2247,17 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "async function savePreCloseBuzzer(el){"
         "  const enabled = el.checked ? 1 : 0;"
         "  const statusEl = document.getElementById('acStatus');"
-        "  pcSaving = true; statusEl.textContent = 'Saving...';"
+        "  pcSaving = true;"
+        "  const headers = await authHeaders();"
+        "  if(!adminToken){ el.checked = !el.checked; pcSaving = false; return; }"
+        "  statusEl.textContent = 'Saving...';"
         "  try{"
         "    const r = await fetch('/settings/pre-close-buzzer', {"
         "      method: 'POST',"
-        "      headers: {...await authHeaders(), 'Content-Type': 'application/x-www-form-urlencoded'},"
+        "      headers: {...headers, 'Content-Type': 'application/x-www-form-urlencoded'},"
         "      body: 'enabled=' + enabled"
         "    });"
-        "    if(!r.ok){ if(r.status===401) adminToken=''; throw new Error(await r.text()); }"
+        "    if(!r.ok){ if(r.status===401) setAdminToken(''); throw new Error(await r.text()); }"
         "    statusEl.textContent = enabled ? 'Beep on.' : 'Beep muted.';"
         "    setTimeout(function(){ statusEl.textContent = ''; }, 3000);"
         "  }catch(e){"
@@ -1249,19 +2271,20 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "  const minutesRaw = parseInt(document.getElementById('acMinutes').value, 10);"
         "  const minutes = Number.isNaN(minutesRaw) ? 60 : minutesRaw;"
         "  const statusEl = document.getElementById('acStatus');"
+        "  const headers = await authHeaders(); if(!adminToken) return;"
         "  statusEl.textContent = 'Saving...';"
         "  try{"
         "    const r = await fetch('/settings/auto-close', {"
         "      method: 'POST',"
-        "      headers: {...await authHeaders(), 'Content-Type': 'application/x-www-form-urlencoded'},"
+        "      headers: {...headers, 'Content-Type': 'application/x-www-form-urlencoded'},"
         "      body: 'enabled=' + enabled + '&minutes=' + minutes"
         "    });"
-        "    if(!r.ok){ if(r.status===401) adminToken=''; throw new Error(await r.text()); }"
+        "    if(!r.ok){ if(r.status===401) setAdminToken(''); throw new Error(await r.text()); }"
         "    statusEl.textContent = 'Saved.';"
         "    refresh();"
         "    setTimeout(function(){ statusEl.textContent = ''; }, 3000);"
         "  }catch(e){"
-        "    statusEl.textContent = 'Save failed: ' + e.message + '';"
+        "    statusEl.textContent = 'Save failed: ' + e.message;"
         "  }"
         "}"
         "let scLoaded = false;"
@@ -1282,12 +2305,11 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "  return (!scheduleEnabled && deviceTz === 'UTC0' && m && m !== 'UTC0') ? m : '';"
         "}"
         "function useBrowserTz(){"
-        "  const el = document.getElementById('scTz');"
         "  const st = document.getElementById('scStatus');"
         "  let name = '';"
         "  try { name = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch(e) {}"
-        "  if (TZ_MAP[name]) { el.value = TZ_MAP[name]; st.textContent = 'Using ' + name + '. Save to apply.'; }"
-        "  else { st.textContent = 'Unknown zone' + (name ? ' (' + name + ')' : '') + ' - enter a POSIX TZ string.'; }"
+        "  if (TZ_MAP[name]) { syncTzDropdown(TZ_MAP[name]); st.textContent = 'Using ' + name + '. Save to apply.'; }"
+        "  else { st.textContent = 'Unknown zone' + (name ? ' (' + name + ')' : '') + ' - choose Custom POSIX TZ.'; }"
         "}"
         "function renderScheduleInfo(s){"
         "  const el = document.getElementById('scInfo');"
@@ -1302,14 +2324,15 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "  const time = document.getElementById('scTime').value;"
         "  const tz = document.getElementById('scTz').value.trim();"
         "  const statusEl = document.getElementById('scStatus');"
+        "  const headers = await authHeaders(); if(!adminToken) return;"
         "  statusEl.textContent = 'Saving...';"
         "  try{"
         "    const r = await fetch('/settings/close-schedule', {"
         "      method: 'POST',"
-        "      headers: {...await authHeaders(), 'Content-Type': 'application/x-www-form-urlencoded'},"
+        "      headers: {...headers, 'Content-Type': 'application/x-www-form-urlencoded'},"
         "      body: 'enabled=' + enabled + '&time=' + encodeURIComponent(time) + '&tz=' + encodeURIComponent(tz)"
         "    });"
-        "    if(!r.ok){ if(r.status===401) adminToken=''; throw new Error(await r.text()); }"
+        "    if(!r.ok){ if(r.status===401) setAdminToken(''); throw new Error(await r.text()); }"
         "    statusEl.textContent = 'Saved.';"
         "    refresh();"
         "    setTimeout(function(){ statusEl.textContent = ''; }, 3000);"
@@ -1324,6 +2347,7 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "  const bar = document.getElementById('fwProgressBar');"
         "  const file = fileInput.files[0];"
         "  if(!file){ statusEl.textContent = 'Choose a .bin file first.'; return; }"
+        "  const headers = await authHeaders(); if(!adminToken) return;"
         "  const xhr = new XMLHttpRequest();"
         "  xhr.open('POST', '/firmware/update');"
         "  document.getElementById('fwUploadRow').style.display = 'none';"
@@ -1345,7 +2369,7 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "        + ' on partition ' + (info.partition || '?') + '. Review before rebooting.';"
         "      document.getElementById('fwConfirmRow').style.display = 'flex';"
         "    }else{"
-        "      if(xhr.status===401) adminToken='';"
+        "      if(xhr.status===401) setAdminToken('');"
         "      statusEl.textContent = 'Upload failed (' + xhr.status + '): ' + xhr.responseText;"
         "      document.getElementById('fwUploadRow').style.display = 'flex';"
         "      wrap.style.display = 'none';"
@@ -1356,26 +2380,27 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "    document.getElementById('fwUploadRow').style.display = 'flex';"
         "    wrap.style.display = 'none';"
         "  };"
-        "  xhr.setRequestHeader('X-GDO-Token', (await authHeaders())['X-GDO-Token']);"
+        "  xhr.setRequestHeader('X-GDO-Token', headers['X-GDO-Token']);"
         "  xhr.send(file);"
         "}"
         "async function confirmFirmware(){"
         "  const statusEl = document.getElementById('fwStatus');"
         "  if(!confirm('Reboot into the uploaded firmware now? HomeKit and the door link will be briefly unavailable.')) return;"
+        "  const headers = await authHeaders(); if(!adminToken) return;"
         "  document.getElementById('fwConfirmRow').style.display = 'none';"
         "  try{"
-        "    const r = await fetch('/firmware/confirm', {method:'POST',headers:await authHeaders()});"
-        "    if(!r.ok){ if(r.status===401) adminToken=''; throw new Error(await r.text()); }"
-        "    statusEl.textContent = 'Rebooting... page will reload automatically in a few seconds.';"
-        "    document.getElementById('auto').checked = false;"
-        "    setTimeout(function(){ location.reload(); }, 8000);"
+        "    const r = await fetch('/firmware/confirm', {method:'POST',headers});"
+        "    if(!r.ok){ if(r.status===401) setAdminToken(''); throw new Error(await r.text()); }"
+        "    statusEl.textContent = 'Rebooting into new firmware...';"
+        "    startReconnectWatch('Rebooting into new firmware... waiting for device to reconnect.');"
         "  }catch(e){"
         "    statusEl.textContent = 'Confirm failed: ' + e.message; document.getElementById('fwConfirmRow').style.display = 'flex';"
         "  }"
         "}"
         "async function cancelFirmware(){"
         "  const statusEl = document.getElementById('fwStatus');"
-        "  try{ const r=await fetch('/firmware/cancel', {method:'POST',headers:await authHeaders()}); if(!r.ok){if(r.status===401) adminToken=''; throw new Error(await r.text());} }catch(e){statusEl.textContent='Cancel failed: '+e.message; return;}"
+        "  const headers = await authHeaders(); if(!adminToken) return;"
+        "  try{ const r=await fetch('/firmware/cancel', {method:'POST',headers}); if(!r.ok){if(r.status===401) setAdminToken(''); throw new Error(await r.text());} }catch(e){statusEl.textContent='Cancel failed: '+e.message; return;}"
         "  document.getElementById('fwConfirmRow').style.display = 'none';"
         "  document.getElementById('fwUploadRow').style.display = 'flex';"
         "  document.getElementById('fwProgressWrap').style.display = 'none';"
@@ -1387,14 +2412,14 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "  const otherVer = document.getElementById('fwOtherVersion').textContent;"
         "  if(otherVer === 'none' || otherVer === '?'){ statusEl.textContent = 'No valid image on the other slot.'; return; }"
         "  if(!confirm('Roll back to ' + other + ' (' + otherVer + ') and reboot now? HomeKit and the door link will be briefly unavailable.')) return;"
+        "  const headers = await authHeaders(); if(!adminToken) return;"
         "  try{"
-        "    const r = await fetch('/firmware/rollback', {method:'POST',headers:await authHeaders()});"
+        "    const r = await fetch('/firmware/rollback', {method:'POST',headers});"
         "    if(r.ok){"
-        "      statusEl.textContent = 'Rolling back and rebooting... page will reload automatically in a few seconds.';"
-        "      document.getElementById('auto').checked = false;"
-        "      setTimeout(function(){ location.reload(); }, 8000);"
+        "      statusEl.textContent = 'Rolling back and rebooting...';"
+        "      startReconnectWatch('Rolling back firmware... waiting for device to reconnect.');"
         "    }else{"
-        "      if(r.status===401) adminToken='';"
+        "      if(r.status===401) setAdminToken('');"
         "      statusEl.textContent = 'Rollback failed (' + r.status + '): ' + await r.text();"
         "    }"
         "  }catch(e){"
@@ -1435,8 +2460,10 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     // boots on some Sec+2.0 hardware (gdolib's own auto-detection can
     // settle on the wrong protocol), so this is worth surfacing directly
     // rather than only being visible by reading a full serial log.
-    gdo_status_t full_status;
-    gdo_get_status(&full_status);
+    gdo_status_t full_status = {};
+    if (gdo_get_status(&full_status) != ESP_OK) {
+        full_status.battery = GDO_BATT_STATE_UNKNOWN;
+    }
 
     wifi_ap_record_t ap_info;
     bool wifi_ok = (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK);
@@ -1484,9 +2511,21 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     escape_json_version(app_desc ? app_desc->version : "unknown", running_version_json, sizeof(running_version_json));
     escape_json_version(have_other_version ? other_app_desc.version : "none", other_version_json, sizeof(other_version_json));
     escape_json_version(s_ota_pending_version, pending_version_json, sizeof(pending_version_json));
-    char buf[2560];
+
+    char display_name[48];
+    format_display_name(display_name, sizeof(display_name));
+    char dev_name_esc[96], custom_name_esc[96], host_esc[80];
+    json_escape_copy(display_name, sizeof(display_name), dev_name_esc, sizeof(dev_name_esc));
+    json_escape_copy(s_device_name, sizeof(s_device_name), custom_name_esc, sizeof(custom_name_esc));
+    json_escape_copy(s_mdns_host, sizeof(s_mdns_host), host_esc, sizeof(host_esc));
+
+    char buf[3072];
     int n = snprintf(buf, sizeof(buf),
         "{"
+        "\"device_name\":\"%s\","
+        "\"custom_name\":\"%s\","
+        "\"device_id\":\"%s\","
+        "\"hostname\":\"%s.local\","
         "\"door\":\"%s\","
         "\"light\":\"%s\","
         "\"lock\":\"%s\","
@@ -1527,6 +2566,10 @@ static esp_err_t status_get_handler(httpd_req_t *req)
         "\"password_set\":%s,"
         "\"pairing_fault\":%s"
         "}",
+        dev_name_esc,
+        custom_name_esc,
+        s_device_id,
+        host_esc,
         safe_str(gdo_door_state_to_string(door)),
         safe_str(gdo_light_state_to_string(light)),
         safe_str(gdo_lock_state_to_string(lock)),
@@ -1653,7 +2696,7 @@ static bool start_httpd_server(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = DIAG_WEB_PORT;
-    config.max_uri_handlers = 18;
+    config.max_uri_handlers = 24;
     config.lru_purge_enable = true;
     // Flash-write paths in the firmware upload handler want more headroom
     // than the 4KB default, and a ~1.7MB upload over a slow WiFi link
@@ -1769,6 +2812,8 @@ static bool start_httpd_server(void)
     }
     if (httpd_register_uri_handler(s_server, &pre_close_buzzer_uri) != ESP_OK) {
         ESP_LOGE(TAG, "Failed to register /settings/pre-close-buzzer handler");
+        httpd_stop(s_server);
+        s_server = nullptr;
         return false;
     }
     if (httpd_register_uri_handler(s_server, &auto_close_uri) != ESP_OK) {
@@ -1821,6 +2866,41 @@ static bool start_httpd_server(void)
         return false;
     }
 
+    httpd_uri_t device_name_uri = {};
+    device_name_uri.uri = "/settings/device-name";
+    device_name_uri.method = HTTP_POST;
+    device_name_uri.handler = device_name_post_handler;
+
+    httpd_uri_t control_door_uri = {};
+    control_door_uri.uri = "/control/door";
+    control_door_uri.method = HTTP_POST;
+    control_door_uri.handler = control_door_post_handler;
+
+    httpd_uri_t control_light_uri = {};
+    control_light_uri.uri = "/control/light";
+    control_light_uri.method = HTTP_POST;
+    control_light_uri.handler = control_light_post_handler;
+
+    httpd_uri_t control_lock_uri = {};
+    control_lock_uri.uri = "/control/lock";
+    control_lock_uri.method = HTTP_POST;
+    control_lock_uri.handler = control_lock_post_handler;
+
+    httpd_uri_t peers_uri = {};
+    peers_uri.uri = "/peers";
+    peers_uri.method = HTTP_GET;
+    peers_uri.handler = peers_get_handler;
+
+    if (httpd_register_uri_handler(s_server, &device_name_uri) != ESP_OK ||
+        httpd_register_uri_handler(s_server, &control_door_uri) != ESP_OK ||
+        httpd_register_uri_handler(s_server, &control_light_uri) != ESP_OK ||
+        httpd_register_uri_handler(s_server, &control_lock_uri) != ESP_OK ||
+        httpd_register_uri_handler(s_server, &peers_uri) != ESP_OK) {
+        httpd_stop(s_server);
+        s_server = nullptr;
+        return false;
+    }
+
     ESP_LOGI(TAG, "Diagnostics web server started on port %d", DIAG_WEB_PORT);
     return true;
 }
@@ -1868,6 +2948,7 @@ static void wait_for_network_and_start_task(void *arg)
     }
 
     ESP_LOGI(TAG, "Network ready, starting diagnostics web server...");
+    init_device_identity();
     while (!init_admin_credentials() || !start_httpd_server()) {
         // Do not accept an OTA image before its recovery interface works.
         vTaskDelay(pdMS_TO_TICKS(5000));
@@ -1890,17 +2971,19 @@ static void wait_for_network_and_start_task(void *arg)
     // one to gdo-blaq-2), and when they sit on networks joined by an mDNS
     // reflector the HAP service's host reference could end up pointing at
     // the other unit or a stale address.
+    char mdns_inst[48];
+    format_display_name(mdns_inst, sizeof(mdns_inst));
+    mdns_txt_item_t http_txt[2] = {
+        { "app", "gdo-blaq" },
+        { "id", s_device_id },
+    };
     esp_err_t mdns_err = mdns_init();
     if (mdns_err == ESP_OK) {
-        uint8_t mac[6] = {0};
-        char hostname[32];
-        esp_efuse_mac_get_default(mac);
-        snprintf(hostname, sizeof(hostname), "%s-%02x%02x%02x",
-                 DIAG_MDNS_HOSTNAME_PREFIX, mac[3], mac[4], mac[5]);
-        mdns_hostname_set(hostname);
-        mdns_instance_name_set("GDO Diagnostics");
-        mdns_service_add("GDO Diagnostics", "_http", "_tcp", DIAG_WEB_PORT, NULL, 0);
-        ESP_LOGI(TAG, "mDNS advertised as http://%s.local:%d/", hostname, DIAG_WEB_PORT);
+        mdns_hostname_set(s_mdns_host);
+        mdns_instance_name_set(mdns_inst);
+        mdns_service_add(mdns_inst, "_http", "_tcp", DIAG_WEB_PORT, http_txt, 2);
+        s_mdns_started = true;
+        ESP_LOGI(TAG, "mDNS advertised as http://%s.local:%d/ (%s)", s_mdns_host, DIAG_WEB_PORT, mdns_inst);
     } else {
         ESP_LOGW(TAG, "mdns_init() failed: %s - diagnostics page will only be reachable by IP",
                  esp_err_to_name(mdns_err));
@@ -1942,6 +3025,9 @@ static void diag_restart_task(void *arg)
 {
     do {
         s_restart_again = false;
+        while (s_ota_upload_in_progress) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
         ESP_LOGI(TAG, "Restarting diagnostics web server after network change");
         if (s_server) {
             httpd_stop(s_server);
@@ -1986,6 +3072,6 @@ void diag_webserver_start(void)
     // Safe to call this immediately from app_main() - the actual httpd
     // startup is deferred until the network is confirmed ready (see
     // wait_for_network_and_start_task above).
-    xTaskCreate(wait_for_network_and_start_task, "diag_web_wait", 3072, NULL,
+    xTaskCreate(wait_for_network_and_start_task, "diag_web_wait", 6144, NULL,
                 tskIDLE_PRIORITY + 1, NULL);
 }

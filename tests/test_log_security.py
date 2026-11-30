@@ -182,6 +182,26 @@ async function answerPasswordPrompt(value){
  adminToken='';calls=[];await refresh();
  assert.equal(calls.length,0);
  assert.notEqual(document.getElementById('pwPromptOverlay').style.display, 'flex');
+ // Cancelling the password prompt must not fire POST/XHR requests with an empty token.
+ async function cancelPasswordPrompt(){
+  for(let i=0;i<50 && !pwPromptResolve;i++){ await new Promise(r=>realSetImmediate(r)); }
+  assert(pwPromptResolve, 'password prompt was not shown');
+  pwPromptCancel();
+ }
+ let xhrSent = false;
+ global.XMLHttpRequest = function(){ return { open(){}, setRequestHeader(){}, send(){ xhrSent = true; }, upload:{} }; };
+ document.getElementById('fwFile').files = [{name:'fw.bin'}];
+ adminToken=''; calls=[];
+ const pUp = uploadFirmware();
+ await cancelPasswordPrompt();
+ await pUp;
+ assert.equal(xhrSent, false);
+ const buzzEl = { checked: false };
+ const pBz = savePreCloseBuzzer(buzzEl);
+ await cancelPasswordPrompt();
+ await pBz;
+ assert.equal(calls.length, 0);
+ assert.equal(buzzEl.checked, true); // reverted cleanly on cancel
 })().catch(e=>{console.error(e);process.exit(1);});
 '''], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
