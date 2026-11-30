@@ -425,6 +425,7 @@ void homekit_task_entry(void* ctx) {
             HOMEKIT_CHARACTERISTIC_TARGET_DOOR_STATE_OPEN,
             HOMEKIT_CHARACTERISTIC_OBSTRUCTION_SENSOR_CLEAR);
     hap_serv_add_char(gdo_svc, hap_char_name_create(const_cast<char*>("Konnected blaQ")));
+    hap_serv_mark_primary(gdo_svc);
 
     hap_serv_set_write_cb(gdo_svc, gdo_svc_set);
 
@@ -462,6 +463,7 @@ void homekit_task_entry(void* ctx) {
 
     // create the light service with no optional characteristics (e.g. brightness)
     light_svc = hap_serv_lightbulb_create(false);
+    hap_serv_add_char(light_svc, hap_char_name_create(const_cast<char*>("Garage Light")));
 
     hap_serv_set_write_cb(light_svc, light_svc_set);
 
