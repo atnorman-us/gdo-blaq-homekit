@@ -29,6 +29,7 @@
 #include "close_schedule.h"
 #include "activity_history.h"
 #include "clock_sync.h"
+#include <atomic>
 #include <string.h>
 #include "gdo_settings.h"
 #include "diagnostics_counters.h"
@@ -133,13 +134,15 @@ static gdo_motion_state_t      last_motion      = GDO_MOTION_STATE_MAX;
 // confirmed OPEN right now; set exclusively through set_last_door_state()
 // below so every place that updates last_door keeps this in sync too,
 // rather than needing six separate call sites to remember to.
-static volatile int64_t s_door_open_since_ms   = 0;
+// Guarded by ControlGuard (s_auto_close_timeout_ms / s_auto_close_enabled are
+// atomic so lock-free getters are safe too).
+static int64_t s_door_open_since_ms   = 0;
 // Written ONLY by set_last_door_state(): when the door last arrived at OPEN
 // (0 if not open). Unlike s_door_open_since_ms, auto-close never resets it,
 // so scheduled close can tell how long the door has really been open.
-static volatile int64_t s_door_continuously_open_since_ms = 0;
-static volatile bool    s_auto_close_triggered = false;
-static volatile uint32_t s_auto_close_timeout_ms = GDO_AUTO_CLOSE_TIMEOUT_DEFAULT_MS;
+static int64_t s_door_continuously_open_since_ms = 0;
+static bool    s_auto_close_triggered = false;
+static std::atomic<uint32_t> s_auto_close_timeout_ms{GDO_AUTO_CLOSE_TIMEOUT_DEFAULT_MS};
 
 // Off by default - auto-close is a real safety-relevant behavior change
 // (the door will move on its own with nobody having asked it to, right
@@ -147,7 +150,7 @@ static volatile uint32_t s_auto_close_timeout_ms = GDO_AUTO_CLOSE_TIMEOUT_DEFAUL
 // firmware got updated. When first enabled with no saved timeout yet,
 // s_auto_close_timeout_ms is already sitting at its 60-minute default
 // above, so enabling it needs no extra "populate the default" logic.
-static volatile bool s_auto_close_enabled = false;
+static std::atomic<bool> s_auto_close_enabled{false};
 // Scheduled close (see close_schedule.h). Guarded by ControlGuard. Off by
 // default for the same reason auto-close is: the door moving on its own is a
 // behavior change that must be opted into.
@@ -188,7 +191,7 @@ static int64_t s_sync_first_failure_ms = 0;
 // for the diagnostics dashboard. Purely informational - doesn't change
 // retry behavior, since retrying is harmless and costs nothing if pairing
 // is later restored.
-static volatile bool s_gdo_pairing_fault = false;
+static std::atomic<bool> s_gdo_pairing_fault{false};
 #define GDO_PAIRING_FAULT_TIMEOUT_MS (15 * 60 * 1000)
 
 static gdo_learn_state_t       last_learn       = GDO_LEARN_STATE_MAX;
@@ -199,12 +202,16 @@ static gdo_learn_state_t       last_learn       = GDO_LEARN_STATE_MAX;
 // has had any chance to run.
 static SemaphoreHandle_t s_gdo_synced_sem = nullptr;
 static SemaphoreHandle_t s_gdo_protocol_identified_sem = nullptr;
-static volatile bool     s_gdo_protocol_identified = false;
-static volatile bool             s_door_in_transition   = false;
-static volatile int64_t          s_transition_start_ms  = 0;
-static volatile gdo_door_state_t s_transition_target    = GDO_DOOR_STATE_MAX;
+static std::atomic<bool>    s_gdo_protocol_identified{false};
+static std::atomic<int64_t> s_last_status_event_ms{0};
+// Transition tracking fields are guarded by ControlGuard so dual-core
+// gdo_watchdog_task never sees s_door_in_transition=true with a stale
+// s_transition_start_ms from an earlier transition.
+static bool             s_door_in_transition   = false;
+static int64_t          s_transition_start_ms  = 0;
+static gdo_door_state_t s_transition_target    = GDO_DOOR_STATE_MAX;
 
-static volatile uint32_t s_transition_start_raw = 0;
+static uint32_t s_transition_start_raw = 0;
 static SemaphoreHandle_t s_control_mutex;
 static uint32_t s_close_generation;
 static uint32_t s_auto_close_generation;
@@ -509,10 +516,17 @@ static void process_door_position(const gdo_status_t *status)
         // from last_door, not from door_target - see that handler) and
         // doesn't share this dependency, so prefer it whenever a
         // transition is actively being tracked.
-        if (s_door_in_transition) {
-            if (s_transition_target == GDO_DOOR_STATE_OPENING) {
+        bool in_transition = false;
+        gdo_door_state_t transition_target = GDO_DOOR_STATE_MAX;
+        {
+            ControlGuard guard;
+            in_transition = s_door_in_transition;
+            transition_target = s_transition_target;
+        }
+        if (in_transition) {
+            if (transition_target == GDO_DOOR_STATE_OPENING) {
                 notify_homekit_target_door_state_change(TGT_OPEN);
-            } else if (s_transition_target == GDO_DOOR_STATE_CLOSING) {
+            } else if (transition_target == GDO_DOOR_STATE_CLOSING) {
                 notify_homekit_target_door_state_change(TGT_CLOSED);
             }
         } else if (status->door_target == 0) {
@@ -544,41 +558,44 @@ static void process_door_position(const gdo_status_t *status)
     //  TRANSITION TRACKING (feeds the watchdog task)
     // ────────────────────────────────────────────────
     //
-    if (inferred == GDO_DOOR_STATE_OPENING || inferred == GDO_DOOR_STATE_CLOSING) {
-        if (!s_door_in_transition || s_transition_target != inferred) {
-            s_door_in_transition  = true;
-            s_transition_start_ms = now_ms();
-            s_transition_target   = inferred;
-            s_transition_start_raw = raw;
+    {
+        ControlGuard guard;
+        if (inferred == GDO_DOOR_STATE_OPENING || inferred == GDO_DOOR_STATE_CLOSING) {
+            if (!s_door_in_transition || s_transition_target != inferred) {
+                s_transition_start_ms  = now_ms();
+                s_transition_target    = inferred;
+                s_transition_start_raw = raw;
+                s_door_in_transition   = true;
 
-            // Discard any RX errors accumulated while idle - this cycle's
-            // count should reflect only the movement itself.
-            diag_rx_error_count_get_and_reset();
-        }
-    } else {
-        // We reached a resolved state (OPEN/CLOSED/STOPPED) - but don't
-        // trust an OPEN/CLOSED conclusion if raw position flatly
-        // contradicts it (see inferred_confirmed_by_raw above). Without
-        // this check, a stale status->door field falsely looked like an
-        // instant "cycle complete" a few hundred ms after a real close
-        // began, which cleared s_door_in_transition early and let the
-        // separate motor-never-engaged watchdog wrongly fire on a door
-        // that was moving completely normally the whole time.
-        if (!s_door_in_transition) {
-            // Nothing was being tracked - nothing to clear or log.
-        } else if (inferred_confirmed_by_raw) {
-            uint32_t rx_errors = diag_rx_error_count_get_and_reset();
-            ESP_LOGI(TAG, "Cycle summary: %s complete in %" PRId64 " ms, %" PRIu32
-                     " RX errors, obstruction=%s, no watchdog correction needed",
-                     gdo_door_state_to_string(s_transition_target),
-                     now_ms() - s_transition_start_ms, rx_errors,
-                     gdo_obstruction_state_to_string(last_obstruction));
-            s_door_in_transition = false;
+                // Discard any RX errors accumulated while idle - this cycle's
+                // count should reflect only the movement itself.
+                diag_rx_error_count_get_and_reset();
+            }
         } else {
-            ESP_LOGD(TAG, "Ignoring stale %s (raw=%" PRIu32 " still consistent with ongoing %s) - "
-                     "keeping transition tracking active",
-                     gdo_door_state_to_string(inferred), raw,
-                     gdo_door_state_to_string(s_transition_target));
+            // We reached a resolved state (OPEN/CLOSED/STOPPED) - but don't
+            // trust an OPEN/CLOSED conclusion if raw position flatly
+            // contradicts it (see inferred_confirmed_by_raw above). Without
+            // this check, a stale status->door field falsely looked like an
+            // instant "cycle complete" a few hundred ms after a real close
+            // began, which cleared s_door_in_transition early and let the
+            // separate motor-never-engaged watchdog wrongly fire on a door
+            // that was moving completely normally the whole time.
+            if (!s_door_in_transition) {
+                // Nothing was being tracked - nothing to clear or log.
+            } else if (inferred_confirmed_by_raw) {
+                uint32_t rx_errors = diag_rx_error_count_get_and_reset();
+                ESP_LOGI(TAG, "Cycle summary: %s complete in %" PRId64 " ms, %" PRIu32
+                         " RX errors, obstruction=%s, no watchdog correction needed",
+                         gdo_door_state_to_string(s_transition_target),
+                         now_ms() - s_transition_start_ms, rx_errors,
+                         gdo_obstruction_state_to_string(last_obstruction));
+                s_door_in_transition = false;
+            } else {
+                ESP_LOGD(TAG, "Ignoring stale %s (raw=%" PRIu32 " still consistent with ongoing %s) - "
+                         "keeping transition tracking active",
+                         gdo_door_state_to_string(inferred), raw,
+                         gdo_door_state_to_string(s_transition_target));
+            }
         }
     }
 
@@ -587,25 +604,32 @@ static void process_door_position(const gdo_status_t *status)
     //  HOMEKIT UPDATE (shared)
     // ────────────────────────────────────────────────
     //
-    if (inferred != last_door && inferred_confirmed_by_raw) {
-        // If we're jumping directly between two resolved states (Closed <->
-        // Open) without ever having reported an intermediate Opening/Closing,
-        // the opener likely only sent a single status frame reflecting the
-        // final position - confirmed via real Sec+2.0 captures where one
-        // transition showed "Closing" mid-travel and another, on the same
-        // device in the same session, went straight from Closed to Open
-        // with zero transitional frames. We can't report the transition in
-        // real time (we didn't know about it until it was already done),
-        // but we can at least push a brief transitional state before the
-        // final one so HomeKit shows *something* changed rather than an
-        // unexplained instant flip.
-        if (last_door == GDO_DOOR_STATE_CLOSED && inferred == GDO_DOOR_STATE_OPEN) {
-            notify_homekit_current_door_state_change(GDO_DOOR_STATE_OPENING);
-        } else if (last_door == GDO_DOOR_STATE_OPEN && inferred == GDO_DOOR_STATE_CLOSED) {
-            notify_homekit_current_door_state_change(GDO_DOOR_STATE_CLOSING);
-        }
+    bool door_changed = false;
+    {
+        ControlGuard guard;
+        if (inferred != last_door && inferred_confirmed_by_raw) {
+            // If we're jumping directly between two resolved states (Closed <->
+            // Open) without ever having reported an intermediate Opening/Closing,
+            // the opener likely only sent a single status frame reflecting the
+            // final position - confirmed via real Sec+2.0 captures where one
+            // transition showed "Closing" mid-travel and another, on the same
+            // device in the same session, went straight from Closed to Open
+            // with zero transitional frames. We can't report the transition in
+            // real time (we didn't know about it until it was already done),
+            // but we can at least push a brief transitional state before the
+            // final one so HomeKit shows *something* changed rather than an
+            // unexplained instant flip.
+            if (last_door == GDO_DOOR_STATE_CLOSED && inferred == GDO_DOOR_STATE_OPEN) {
+                notify_homekit_current_door_state_change(GDO_DOOR_STATE_OPENING);
+            } else if (last_door == GDO_DOOR_STATE_OPEN && inferred == GDO_DOOR_STATE_CLOSED) {
+                notify_homekit_current_door_state_change(GDO_DOOR_STATE_CLOSING);
+            }
 
-        set_last_door_state(inferred);
+            set_last_door_state(inferred);
+            door_changed = true;
+        }
+    }
+    if (door_changed) {
 
         // Keep Target in sync whenever Current resolves to a definite
         // OPEN/CLOSED. This matters most right after boot: the HAP
@@ -659,8 +683,11 @@ static void process_door_position(const gdo_status_t *status)
         }
     }
 
-    if (status->light != last_light) {
-        last_light = status->light;
+    {
+        ControlGuard guard;
+        if (status->light != last_light) {
+            last_light = status->light;
+        }
     }
     // notify_* functions deduplicate against the value HomeKit actually
     // has (committed only once queued), so call them unconditionally: a
@@ -941,11 +968,12 @@ extern "C" bool gdo_get_auto_close_enabled(void)
 // re-enters OPEN, see set_last_door_state()). For a dashboard countdown.
 extern "C" int64_t gdo_get_auto_close_remaining_ms(void)
 {
+    ControlGuard guard;
     if (!s_auto_close_enabled || s_door_open_since_ms == 0 || s_auto_close_triggered) {
         return -1;
     }
     int64_t elapsed = now_ms() - s_door_open_since_ms;
-    int64_t remaining = (int64_t)s_auto_close_timeout_ms - elapsed;
+    int64_t remaining = (int64_t)s_auto_close_timeout_ms.load() - elapsed;
     return remaining > 0 ? remaining : 0;
 }
 
@@ -1130,11 +1158,12 @@ static void gdo_event_handler(const gdo_status_t* status, gdo_cb_event_t event, 
             uint32_t shift = (s_sync_retry_count > 4) ? 4 : (s_sync_retry_count - 1);
             uint32_t jump = 100u << shift;
 
-            if (gdo_set_rolling_code(status->rolling_code + jump) != ESP_OK) {
+            uint32_t next_rolling = (status->rolling_code + jump) & 0x0FFFFFFFu;
+            if (gdo_set_rolling_code(next_rolling) != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to set rolling code");
             } else {
                 ESP_LOGI(TAG, "Rolling code set to %" PRIu32 " (+%" PRIu32 ", attempt %" PRIu32 "), retrying sync",
-                         status->rolling_code, jump, s_sync_retry_count);
+                         next_rolling, jump, s_sync_retry_count);
                 gdo_sync();
             }
 
@@ -1189,21 +1218,29 @@ static void gdo_event_handler(const gdo_status_t* status, gdo_cb_event_t event, 
     // event rather than only when this file's last_* copy changes. Gating
     // them here meant a push dropped on a full queue was never retried,
     // because this file had already recorded the new value.
-    case GDO_CB_EVENT_LIGHT:
-        if (status->light != last_light) {
-            last_light = status->light;
-            ESP_LOGI(TAG, "Light: %s", gdo_light_state_to_string(status->light));
+    case GDO_CB_EVENT_LIGHT: {
+        {
+            ControlGuard guard;
+            if (status->light != last_light) {
+                last_light = status->light;
+                ESP_LOGI(TAG, "Light: %s", gdo_light_state_to_string(status->light));
+            }
         }
         notify_homekit_light(status->light);
         break;
+    }
 
-    case GDO_CB_EVENT_LOCK:
-        if (status->lock != last_lock) {
-            last_lock = status->lock;
-            ESP_LOGI(TAG, "Lock: %s", gdo_lock_state_to_string(status->lock));
+    case GDO_CB_EVENT_LOCK: {
+        {
+            ControlGuard guard;
+            if (status->lock != last_lock) {
+                last_lock = status->lock;
+                ESP_LOGI(TAG, "Lock: %s", gdo_lock_state_to_string(status->lock));
+            }
         }
         notify_homekit_current_lock(status->lock);
         break;
+    }
 
 case GDO_CB_EVENT_DOOR_POSITION: {
     process_door_position(status);
@@ -1224,13 +1261,17 @@ case GDO_CB_EVENT_DOOR_POSITION: {
         break;
     }
 
-    case GDO_CB_EVENT_MOTION:
-        if (status->motion != last_motion) {
-            last_motion = status->motion;
-            ESP_LOGI(TAG, "Motion: %s", gdo_motion_state_to_string(status->motion));
+    case GDO_CB_EVENT_MOTION: {
+        {
+            ControlGuard guard;
+            if (status->motion != last_motion) {
+                last_motion = status->motion;
+                ESP_LOGI(TAG, "Motion: %s", gdo_motion_state_to_string(status->motion));
+            }
         }
         notify_homekit_motion(status->motion);
         break;
+    }
 
     case GDO_CB_EVENT_BATTERY:
         ESP_LOGI(TAG, "Battery: %s", gdo_battery_state_to_string(status->battery));
@@ -1273,32 +1314,36 @@ case GDO_CB_EVENT_DOOR_POSITION: {
         // needed to diagnose it properly rather than guessing again.
         if (status->motor == GDO_MOTOR_STATE_ON) {
             gdo_door_state_t motor_inferred = GDO_DOOR_STATE_MAX;
-
-            if (last_door == GDO_DOOR_STATE_CLOSED) {
-                motor_inferred = GDO_DOOR_STATE_OPENING;
-            } else if (last_door == GDO_DOOR_STATE_OPEN) {
-                motor_inferred = GDO_DOOR_STATE_CLOSING;
-            }
-
-            if (motor_inferred != GDO_DOOR_STATE_MAX && motor_inferred != last_door) {
-                set_last_door_state(motor_inferred);
-
-                if (motor_inferred == GDO_DOOR_STATE_OPENING) {
-                    notify_homekit_target_door_state_change(TGT_OPEN);
-                } else {
-                    notify_homekit_target_door_state_change(TGT_CLOSED);
+            {
+                ControlGuard guard;
+                if (last_door == GDO_DOOR_STATE_CLOSED) {
+                    motor_inferred = GDO_DOOR_STATE_OPENING;
+                } else if (last_door == GDO_DOOR_STATE_OPEN) {
+                    motor_inferred = GDO_DOOR_STATE_CLOSING;
                 }
 
-                // Start transition tracking now, at the earliest real
-                // signal we have, instead of waiting for a later
-                // DOOR_POSITION event (if one ever arrives) - gives the
-                // stuck-transition watchdog and status-refresh polling an
-                // accurate start time too.
-                s_door_in_transition  = true;
-                s_transition_start_ms = now_ms();
-                s_transition_target   = motor_inferred;
-                s_transition_start_raw = (uint32_t)status->door_position > 10000
-                                             ? 10000 : (uint32_t)status->door_position;
+                if (motor_inferred != GDO_DOOR_STATE_MAX && motor_inferred != last_door) {
+                    set_last_door_state(motor_inferred);
+
+                    // Start transition tracking now, at the earliest real
+                    // signal we have, instead of waiting for a later
+                    // DOOR_POSITION event (if one ever arrives). Populate
+                    // start time/target/raw BEFORE setting s_door_in_transition.
+                    s_transition_start_ms  = now_ms();
+                    s_transition_target    = motor_inferred;
+                    s_transition_start_raw = (uint32_t)status->door_position > 10000
+                                                 ? 10000 : (uint32_t)status->door_position;
+                    s_door_in_transition   = true;
+                    diag_rx_error_count_get_and_reset();
+                } else {
+                    motor_inferred = GDO_DOOR_STATE_MAX;
+                }
+            }
+
+            if (motor_inferred == GDO_DOOR_STATE_OPENING) {
+                notify_homekit_target_door_state_change(TGT_OPEN);
+            } else if (motor_inferred == GDO_DOOR_STATE_CLOSING) {
+                notify_homekit_target_door_state_change(TGT_CLOSED);
             }
         }
         break;
@@ -1321,13 +1366,17 @@ case GDO_CB_EVENT_DOOR_POSITION: {
                  status->paired_devices.total_all);
         break;
 
-    case GDO_CB_EVENT_LEARN:
-        if (status->learn != last_learn) {
-            last_learn = status->learn;
-            ESP_LOGI(TAG, "Learn: %s", gdo_learn_state_to_string(status->learn));
+    case GDO_CB_EVENT_LEARN: {
+        {
+            ControlGuard guard;
+            if (status->learn != last_learn) {
+                last_learn = status->learn;
+                ESP_LOGI(TAG, "Learn: %s", gdo_learn_state_to_string(status->learn));
+            }
         }
         notify_homekit_learn(status->learn);
         break;
+    }
 
     case GDO_CB_EVENT_OPEN_DURATION_MEASUREMENT:
         ESP_LOGI(TAG, "Measured open duration: %u ms", status->open_ms);
@@ -1490,10 +1539,11 @@ static void resend_last_states_to_homekit(void)
 {
     ControlGuard guard;
     if (last_door != GDO_DOOR_STATE_MAX) notify_homekit_current_door_state_change(last_door);
-    if (last_light != GDO_LIGHT_STATE_MAX) notify_homekit_light(last_light);
-    if (last_lock != GDO_LOCK_STATE_MAX) notify_homekit_current_lock(last_lock);
+    if (last_light != GDO_LIGHT_STATE_MAX) homekit_reconcile_light(last_light);
+    if (last_lock != GDO_LOCK_STATE_MAX) homekit_reconcile_lock(last_lock);
     if (last_obstruction != GDO_OBSTRUCTION_STATE_MAX) notify_homekit_obstruction(last_obstruction);
     if (last_motion != GDO_MOTION_STATE_MAX) notify_homekit_motion(last_motion);
+    if (last_learn != GDO_LEARN_STATE_MAX) homekit_reconcile_learn(last_learn);
 }
 
 static void gdo_watchdog_task(void *arg)
@@ -1508,37 +1558,31 @@ static void gdo_watchdog_task(void *arg)
         //    was dropped. Pull a fresh status directly (gdo_get_status() is a
         //    cheap read, unlike gdo_sync() which renegotiates the rolling
         //    code) and re-derive the real position ourselves.
-        if (s_door_in_transition) {
+        bool trans_active = false;
+        int64_t trans_start_ms = 0;
+        gdo_door_state_t trans_target = GDO_DOOR_STATE_MAX;
+        uint32_t trans_start_raw = 0;
+        {
+            ControlGuard guard;
+            trans_active = s_door_in_transition;
+            trans_start_ms = s_transition_start_ms;
+            trans_target = s_transition_target;
+            trans_start_raw = s_transition_start_raw;
+        }
+        if (trans_active) {
             gdo_status_t status;
             esp_err_t err = gdo_get_status(&status);
 
             if (err == ESP_OK) {
-                int64_t elapsed_signed = now - s_transition_start_ms;
+                int64_t elapsed_signed = now - trans_start_ms;
                 uint32_t elapsed = elapsed_signed > 0 ? (uint32_t)elapsed_signed : 0;
                 uint32_t raw_now = (uint32_t)status.door_position;
                 if (raw_now > 10000) raw_now = 10000;
 
-                int32_t moved = (int32_t)raw_now - (int32_t)s_transition_start_raw;
+                int32_t moved = (int32_t)raw_now - (int32_t)trans_start_raw;
                 if (moved < 0) moved = -moved;
 
-                // door_position during a transition isn't live sensor data -
-                // gdolib dead-reckons it from a PREVIOUSLY LEARNED open_ms/
-                // close_ms (see the note on the V2 raw-threshold fallback
-                // above). If that direction's travel time has never been
-                // learned yet (measured_ms == 0 - early in a boot, or after
-                // certain resets), gdolib has nothing to interpolate from,
-                // so raw legitimately stays flat for the ENTIRE transition
-                // regardless of whether the door is moving completely
-                // normally. Confirmed in the field: a real ~17s close where
-                // raw sat pinned at its starting value the whole time,
-                // because this was evidently early enough in that device's
-                // learning that close_ms wasn't populated yet - the fast
-                // stall-check below would (and did, on a build without this
-                // guard) false-trigger on every single transition for that
-                // window, not just occasionally. Only trust "raw hasn't
-                // moved" as stall evidence once gdolib has proven it CAN
-                // move raw for this direction at all.
-                uint16_t measured_ms = (s_transition_target == GDO_DOOR_STATE_OPENING)
+                uint16_t measured_ms = (trans_target == GDO_DOOR_STATE_OPENING)
                                            ? status.open_ms
                                            : status.close_ms;
 
@@ -1546,12 +1590,6 @@ static void gdo_watchdog_task(void *arg)
                                (elapsed >= GDO_DOOR_STALL_CHECK_MS) &&
                                ((uint32_t)moved < GDO_DOOR_STALL_MOVEMENT_MIN);
 
-                // Use the door's own measured travel time once the library
-                // has learned it; otherwise fall back to a conservative
-                // fixed ceiling. Skip both entirely if the door has plainly
-                // never moved at all since the motor turned on - that's not
-                // a slow transit, it's a refused/aborted move, and doesn't
-                // deserve the same generous ceiling.
                 uint32_t timeout_ms = stalled
                                            ? GDO_DOOR_STALL_CHECK_MS
                                            : (measured_ms > 0
@@ -1564,77 +1602,82 @@ static void gdo_watchdog_task(void *arg)
                     gdo_door_state_t resolved = GDO_DOOR_STATE_MAX;
 
                     // status.door is authoritative whenever it's already
-                    // definitive (OPEN/CLOSED/STOPPED). Otherwise - door
-                    // still reads OPENING/CLOSING/MAX - fall back to raw
-                    // position at an extreme as the best information
-                    // available once the timeout above has already elapsed.
-                    // NOTE: raw was confirmed in the field to reach an
-                    // extreme value well before the door's real, learned
-                    // travel time (2.5s vs ~15s in one capture), so this is
-                    // a deliberate accuracy/speed tradeoff, not a
-                    // guaranteed-correct signal - see chat history around
-                    // GDO_DOOR_POS_CONFIRM_GRACE_MS if that tradeoff ever
-                    // needs revisiting.
+                    // definitive (OPEN/CLOSED/STOPPED). Only fall back to raw
+                    // position when stalled (door never moved away from its
+                    // confirmed starting endpoint). When !stalled and
+                    // status.door still reads OPENING/CLOSING after timeout,
+                    // raw has simply been dead-reckoned to the target endpoint
+                    // by gdolib's timer with no wire confirmation - never
+                    // fabricate CLOSED/OPEN from a timer; report STOPPED and
+                    // request fresh status instead.
                     if (status.door == GDO_DOOR_STATE_OPEN ||
                         status.door == GDO_DOOR_STATE_CLOSED ||
                         status.door == GDO_DOOR_STATE_STOPPED) {
                         resolved = status.door;
-                    } else if (raw <= GDO_DOOR_POS_OPEN_THRESHOLD) {
-                        resolved = GDO_DOOR_STATE_OPEN;
-                    } else if (raw >= GDO_DOOR_POS_CLOSED_THRESHOLD) {
-                        resolved = GDO_DOOR_STATE_CLOSED;
+                    } else if (stalled) {
+                        if (raw <= GDO_DOOR_POS_OPEN_THRESHOLD) {
+                            resolved = GDO_DOOR_STATE_OPEN;
+                        } else if (raw >= GDO_DOOR_POS_CLOSED_THRESHOLD) {
+                            resolved = GDO_DOOR_STATE_CLOSED;
+                        }
                     }
 
-                    s_door_in_transition = false;
-                    uint32_t rx_errors = diag_rx_error_count_get_and_reset();
-
-                    if (resolved != GDO_DOOR_STATE_MAX) {
-                        // The door actually arrived - our own event handler
-                        // just never got (or acted on) the frame saying so.
-                        bool from_protocol_state = (status.door == resolved);
-                        ESP_LOGW(TAG,
-                                 "%s timed out after %" PRIu32 " ms (limit %" PRIu32
-                                 " ms, %" PRIu32 " RX errors) - re-derived %s from %s (raw=%" PRIu32 ")",
-                                 gdo_door_state_to_string(s_transition_target), elapsed,
-                                 timeout_ms, rx_errors, gdo_door_state_to_string(resolved),
-                                 from_protocol_state ? "status.door" : "raw position",
-                                 raw);
-
-                        if (resolved != last_door) {
-                            set_last_door_state(resolved);
+                    bool still_same_transition = false;
+                    {
+                        ControlGuard guard;
+                        if (s_door_in_transition && s_transition_start_ms == trans_start_ms) {
+                            s_door_in_transition = false;
+                            still_same_transition = true;
                         }
+                    }
 
-                        // Also fix HomeKit's target right here rather than
-                        // waiting for the separate never-engaged watchdog to
-                        // catch it on its own tail - if the motor did fire
-                        // (this branch only runs when s_door_in_transition
-                        // was true) but the door never actually reached the
-                        // commanded target, the target is stale too.
-                        gdo_door_state_t requested_target =
-                            (status.door_target == 0)     ? GDO_DOOR_STATE_OPEN :
-                            (status.door_target == 10000) ? GDO_DOOR_STATE_CLOSED :
-                                                             GDO_DOOR_STATE_MAX;
-                        if (requested_target != GDO_DOOR_STATE_MAX && requested_target != resolved) {
-                            if (resolved == GDO_DOOR_STATE_OPEN) {
-                                notify_homekit_target_door_state_change(TGT_OPEN);
-                            } else if (resolved == GDO_DOOR_STATE_CLOSED) {
-                                notify_homekit_target_door_state_change(TGT_CLOSED);
+                    if (still_same_transition) {
+                        uint32_t rx_errors = diag_rx_error_count_get_and_reset();
+
+                        if (resolved != GDO_DOOR_STATE_MAX) {
+                            bool from_protocol_state = (status.door == resolved);
+                            ESP_LOGW(TAG,
+                                     "%s timed out after %" PRIu32 " ms (limit %" PRIu32
+                                     " ms, %" PRIu32 " RX errors) - re-derived %s from %s (raw=%" PRIu32 ")",
+                                     gdo_door_state_to_string(trans_target), elapsed,
+                                     timeout_ms, rx_errors, gdo_door_state_to_string(resolved),
+                                     from_protocol_state ? "status.door" : "raw position",
+                                     raw);
+
+                            {
+                                ControlGuard guard;
+                                if (resolved != last_door) {
+                                    set_last_door_state(resolved);
+                                }
                             }
-                        }
-                    } else {
-                        // Position is still genuinely mid-range - either the
-                        // door is mechanically stuck or the link has stalled.
-                        // Don't guess OPEN/CLOSED; report STOPPED honestly and
-                        // request fresh status or synchronization as appropriate.
-                        ESP_LOGW(TAG,
-                                 "%s timed out after %" PRIu32 " ms, raw=%" PRIu32
-                                 " still mid-travel (%" PRIu32 " RX errors) - marking STOPPED, requesting status recovery",
-                                 gdo_door_state_to_string(s_transition_target), elapsed, raw, rx_errors);
 
-                        if (last_door != GDO_DOOR_STATE_STOPPED) {
-                            set_last_door_state(GDO_DOOR_STATE_STOPPED);
+                            gdo_door_state_t requested_target =
+                                (status.door_target == 0)     ? GDO_DOOR_STATE_OPEN :
+                                (status.door_target == 10000) ? GDO_DOOR_STATE_CLOSED :
+                                                                 GDO_DOOR_STATE_MAX;
+                            if (requested_target != GDO_DOOR_STATE_MAX && requested_target != resolved) {
+                                if (resolved == GDO_DOOR_STATE_OPEN) {
+                                    notify_homekit_target_door_state_change(TGT_OPEN);
+                                } else if (resolved == GDO_DOOR_STATE_CLOSED) {
+                                    notify_homekit_target_door_state_change(TGT_CLOSED);
+                                }
+                            }
+                        } else {
+                            // Position is unconfirmed or mid-range - report
+                            // STOPPED honestly and request fresh status.
+                            ESP_LOGW(TAG,
+                                     "%s timed out after %" PRIu32 " ms, raw=%" PRIu32
+                                     " unconfirmed (%" PRIu32 " RX errors) - marking STOPPED, requesting status recovery",
+                                     gdo_door_state_to_string(trans_target), elapsed, raw, rx_errors);
+
+                            {
+                                ControlGuard guard;
+                                if (last_door != GDO_DOOR_STATE_STOPPED) {
+                                    set_last_door_state(GDO_DOOR_STATE_STOPPED);
+                                }
+                            }
+                            request_gdo_status_recovery();
                         }
-                        request_gdo_status_recovery();
                     }
                 }
             } else {
@@ -1647,7 +1690,9 @@ static void gdo_watchdog_task(void *arg)
         {
             gdo_status_t status;
             if (gdo_get_status(&status) == ESP_OK) {
-                bool pending = status.synced && !s_door_in_transition &&
+                bool in_trans;
+                { ControlGuard guard; in_trans = s_door_in_transition; }
+                bool pending = status.synced && !in_trans &&
                     ((status.door_target == 0 && status.door == GDO_DOOR_STATE_CLOSED) ||
                      (status.door_target == 10000 && status.door == GDO_DOOR_STATE_OPEN));
                 // No retry on a toggle-only (Security+ 1.0) opener: a second
@@ -1666,9 +1711,15 @@ static void gdo_watchdog_task(void *arg)
                     gdo_status_t fresh;
                     if (generation == s_close_generation && gdo_get_status(&fresh) == ESP_OK &&
                         fresh.door == status.door && fresh.door_target == status.door_target &&
-                        (fresh.door_target != 10000 || fresh.obstruction == GDO_OBSTRUCTION_STATE_CLEAR)) {
+                        (fresh.door_target != 10000 ||
+                         (fresh.obstruction == GDO_OBSTRUCTION_STATE_CLEAR &&
+                          last_obstruction == GDO_OBSTRUCTION_STATE_CLEAR))) {
                         esp_err_t retry_err = retry_door_request(s_door_command_id);
                         activity_record("watchdog", retry_err == ESP_OK ? "Door command resent" : "Door retry failed");
+                        // Give the retried command the full engage timeout
+                        // measured from when it was actually sent, not from
+                        // before the 5 s pre-close warning ran.
+                        retry_budget.started_ms = now_ms();
                     } else {
                         activity_record("watchdog", "Door retry cancelled after state change");
                     }
@@ -1700,43 +1751,43 @@ static void gdo_watchdog_task(void *arg)
         //    toward not closing on ambiguous/stale obstruction info rather
         //    than toward closing. Disabled entirely unless explicitly
         //    turned on (see gdo_set_auto_close_enabled(), off by default).
-        uint32_t auto_close_timeout_ms = s_auto_close_timeout_ms;
-        if (s_auto_close_enabled &&
-            s_door_open_since_ms != 0 && !s_auto_close_triggered && !s_sched_close_pending &&
-            (now - s_door_open_since_ms) > auto_close_timeout_ms) {
+        {
+            ControlGuard guard;
+            uint32_t auto_close_timeout_ms = s_auto_close_timeout_ms.load();
+            if (s_auto_close_enabled &&
+                s_door_open_since_ms != 0 && !s_auto_close_triggered &&
+                !s_sched_close_pending && !s_user_close_pending &&
+                (now - s_door_open_since_ms) > auto_close_timeout_ms) {
 
-            if (last_obstruction == GDO_OBSTRUCTION_STATE_CLEAR) {
-                ESP_LOGW(TAG,
-                         "Auto-close: door open for %" PRId64 " ms (limit %" PRIu32 " ms) - "
-                         "sounding warning and closing",
-                         now - s_door_open_since_ms, auto_close_timeout_ms);
-                ControlGuard guard;
-                gdo_status_t current;
-                if (gdo_get_status(&current) != ESP_OK || !current.synced ||
-                    current.door != GDO_DOOR_STATE_OPEN || !s_auto_close_enabled ||
-                    s_auto_close_triggered || s_sched_close_pending ||
-                    gdo_get_auto_close_remaining_ms() != 0 ||
-                    current.obstruction != GDO_OBSTRUCTION_STATE_CLEAR) continue;
-                s_auto_close_generation = s_close_generation;
-                s_auto_close_command_id = s_door_command_id;
-                s_auto_close_triggered = true;
-                activity_record("auto-close", "Close warning started");
-                if (pre_close_warning_run_async(PRE_CLOSE_WARNING_DURATION_MS,
-                                                 auto_close_warning_complete_cb) != ESP_OK) {
-                    s_auto_close_triggered = false;
-                    s_door_open_since_ms = now_ms();
-                    activity_record("auto-close", "Close warning failed to start");
-                    ESP_LOGE(TAG, "Auto-close cancelled: warning could not start");
+                if (last_obstruction == GDO_OBSTRUCTION_STATE_CLEAR) {
+                    gdo_status_t current;
+                    if (gdo_get_status(&current) == ESP_OK && current.synced &&
+                        current.door == GDO_DOOR_STATE_OPEN &&
+                        gdo_get_auto_close_remaining_ms() == 0 &&
+                        current.obstruction == GDO_OBSTRUCTION_STATE_CLEAR) {
+                        ESP_LOGW(TAG,
+                                 "Auto-close: door open for %" PRId64 " ms (limit %" PRIu32 " ms) - "
+                                 "sounding warning and closing",
+                                 now - s_door_open_since_ms, auto_close_timeout_ms);
+                        s_auto_close_generation = s_close_generation;
+                        s_auto_close_command_id = s_door_command_id;
+                        s_auto_close_triggered = true;
+                        activity_record("auto-close", "Close warning started");
+                        if (pre_close_warning_run_async(PRE_CLOSE_WARNING_DURATION_MS,
+                                                         auto_close_warning_complete_cb) != ESP_OK) {
+                            s_auto_close_triggered = false;
+                            s_door_open_since_ms = now_ms();
+                            activity_record("auto-close", "Close warning failed to start");
+                            ESP_LOGE(TAG, "Auto-close cancelled: warning could not start");
+                        }
+                    }
+                } else {
+                    ESP_LOGW(TAG,
+                             "Auto-close: door open for %" PRId64 " ms (limit %" PRIu32 " ms) but "
+                             "last obstruction reading was %s, not Clear - holding off",
+                             now - s_door_open_since_ms, auto_close_timeout_ms,
+                             gdo_obstruction_state_to_string(last_obstruction));
                 }
-            } else {
-                ESP_LOGW(TAG,
-                         "Auto-close: door open for %" PRId64 " ms (limit %" PRIu32 " ms) but "
-                         "last obstruction reading was %s, not Clear - holding off",
-                         now - s_door_open_since_ms, auto_close_timeout_ms,
-                         gdo_obstruction_state_to_string(last_obstruction));
-                // Don't set s_auto_close_triggered - re-check next tick
-                // rather than giving up on this open-duration cycle
-                // entirely, in case obstruction clears shortly after.
             }
         }
 
@@ -1765,6 +1816,7 @@ extern "C" void gdo_diag_get_last_states(gdo_door_state_t *door,
                                           gdo_obstruction_state_t *obstruction,
                                           gdo_motion_state_t *motion)
 {
+    ControlGuard guard;
     if (door)        *door = last_door;
     if (light)       *light = last_light;
     if (lock)        *lock = last_lock;

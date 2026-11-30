@@ -8,6 +8,7 @@
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 
 static const char *TAG = "pre_close_warning";
@@ -20,8 +21,19 @@ static const char *TAG = "pre_close_warning";
 #define BUZZER_DUTY_ON         512    // ~50% duty at 10-bit resolution
 #define BUZZER_DUTY_OFF        0
 
+static volatile bool s_buzzer_enabled = true;
+// Serializes LEDC/GPIO register updates and lets a newer warning cleanly take
+// over hardware ownership from a superseded warning task without the older
+// task turning off the LED/buzzer mid-warning.
+static SemaphoreHandle_t s_warn_hw_mutex = NULL;
+static uint32_t s_warning_seq = 0;
+
 void pre_close_warning_init(void)
 {
+    if (!s_warn_hw_mutex) {
+        s_warn_hw_mutex = xSemaphoreCreateMutex();
+    }
+
     // --- Buzzer: LEDC PWM channel ---
     ledc_timer_config_t timer_conf = {
         .speed_mode       = BUZZER_LEDC_MODE,
@@ -57,8 +69,6 @@ void pre_close_warning_init(void)
              PRE_CLOSE_WARNING_BUZZER_GPIO, PRE_CLOSE_WARNING_LED_GPIO);
 }
 
-static bool s_buzzer_enabled = true;
-
 void pre_close_warning_set_buzzer_enabled(bool enabled)
 {
     s_buzzer_enabled = enabled;
@@ -81,28 +91,40 @@ static inline void led_set(bool on)
     gpio_set_level(PRE_CLOSE_WARNING_LED_GPIO, on ? 1 : 0);
 }
 
+static bool warn_outputs_set_if_owner(uint32_t my_seq, bool on)
+{
+    bool owned = true;
+    if (s_warn_hw_mutex) xSemaphoreTake(s_warn_hw_mutex, portMAX_DELAY);
+    if (__atomic_load_n(&s_warning_seq, __ATOMIC_SEQ_CST) == my_seq) {
+        buzzer_set(on);
+        led_set(on);
+    } else {
+        owned = false;
+    }
+    if (s_warn_hw_mutex) xSemaphoreGive(s_warn_hw_mutex);
+    return owned;
+}
+
 void pre_close_warning_run(uint32_t duration_ms)
 {
+    uint32_t my_seq = __atomic_add_fetch(&s_warning_seq, 1, __ATOMIC_SEQ_CST);
     ESP_LOGI(TAG, "pre-close warning: running for %u ms", (unsigned)duration_ms);
 
     uint32_t elapsed = 0;
     const uint32_t cycle_ms = PRE_CLOSE_WARNING_BEEP_ON_MS + PRE_CLOSE_WARNING_BEEP_OFF_MS;
 
     while (elapsed < duration_ms) {
-        buzzer_set(true);
-        led_set(true);
+        if (!warn_outputs_set_if_owner(my_seq, true)) break;
         vTaskDelay(pdMS_TO_TICKS(PRE_CLOSE_WARNING_BEEP_ON_MS));
 
-        buzzer_set(false);
-        led_set(false);
+        if (!warn_outputs_set_if_owner(my_seq, false)) break;
         vTaskDelay(pdMS_TO_TICKS(PRE_CLOSE_WARNING_BEEP_OFF_MS));
 
         elapsed += cycle_ms;
     }
 
-    // ensure both are off when we return
-    buzzer_set(false);
-    led_set(false);
+    // Only turn off outputs if a newer warning has not taken over the hardware.
+    warn_outputs_set_if_owner(my_seq, false);
     ESP_LOGI(TAG, "pre-close warning: complete");
 }
 
